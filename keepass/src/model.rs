@@ -223,16 +223,15 @@ fn validate_pinning(protector: &dyn MemoryProtectionProvider) -> Result<(), Memo
 
 /// Default per-value ChaCha20 in-memory protection.
 ///
-/// [`Debug`](std::fmt::Debug) is hand-written, and this is the type in the
-/// crate where `zeroize` most directly defeats a derive. Both fields are
-/// `Zeroizing`, and `zeroize` derives `Debug` for `Zeroizing<T>` by printing
-/// the wrapped value — verified against the pinned `zeroize` 1.9, which
-/// renders `Zeroizing([67, 65, 78, …])`. The wrapper is an erasure guarantee,
-/// not a redaction one, so `#[derive(Debug)]` here would put the in-memory
-/// protection key and its nonce in every log line and panic message that
-/// touched a provider. Nothing is printed: both fields are fixed-size, so
-/// their lengths would carry no diagnostic information anyway, and the key is
-/// per-process random material whose hash is a hash of a secret.
+/// [`Debug`](std::fmt::Debug) is hand-written defensively even though both
+/// fields are `Zeroizing` and the pinned `zeroize =1.9.1` redacts wrapped
+/// values in `Zeroizing<T>`'s `Debug` implementation. `Zeroizing` is primarily
+/// an erasure wrapper rather than a security contract for log redaction across
+/// dependency changes, so hand-implementing `Debug` guarantees the in-memory
+/// protection key and nonce are never emitted in logs or panic messages.
+/// Nothing is printed: both fields are fixed-size, so their lengths would carry
+/// no diagnostic information anyway, and the key is per-process random
+/// material.
 pub struct ChaCha20MemoryProtection {
     key: Zeroizing<[u8; 32]>,
     nonce: Zeroizing<[u8; 12]>,

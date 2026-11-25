@@ -18,7 +18,8 @@ cargo add neotales-keepass
 
 **Round-trip a vault in memory.** `save_default` writes KDBX 4.1 with AES-KDF and AES-CBC
 (use `KdbxWriteOptions::recommended()` with `save` for Argon2id and GZip);
-`open` reads KDBX 3.0 through 4.1 and checks the header, HMAC and block checksums before decrypting.
+`open` reads KDBX 3.0 through 4.1, verifying header, HMAC, and block HMACs before decrypting
+KDBX 4 payloads and verifying KDBX 3 hashed-block SHA-256 checksums over the decrypted outer payload.
 
 ```rust
 use std::io::Cursor;

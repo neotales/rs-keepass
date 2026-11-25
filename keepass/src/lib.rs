@@ -20,8 +20,8 @@
 //! unsupported or unauthenticated data fails closed. [`ProtectedValue`] keeps
 //! byte-origin values behind an explicit reveal API, but the core crate does
 //! not claim that text is pinned or that zeroization is guaranteed against
-//! operating-system swap. See the crate `README.md` and `RELEASE-GATE.md` for
-//! the supported format matrix, dependency policy, and remaining limitations.
+//! operating-system swap. See the embedded crate `README.md` below for usage
+//! examples, options, and format details.
 #![doc = include_str!("../README.md")]
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
