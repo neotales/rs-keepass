@@ -16,16 +16,15 @@ default = []
 # DPAPI, for holding a vault key where the platform will not let it reach a page
 # file. Windows only, and off by default.
 windows-dpapi = ["dep:windows-dpapi"]
-# Page-aligned Unix mlock adapter. Off by default, and it does not relax the
-# workspace `forbid(unsafe_code)`: the shim is a `#[cfg(unix)]` module that
-# carries its own local allowance with a reason.
+# Page-aligned Unix mlock adapter. Off by default, and it stays inside the
+# workspace `forbid(unsafe_code)` boundary via `memmap2`'s safe wrapper.
 memory-pin = ["dep:memmap2", "dep:region"]
 
 [dependencies]
 # The version is required as well as the path: cargo ignores the version while the
 # path resolves, and refuses to publish the crate without it.
 neotales-keepass = { path = "../keepass", version = "=0.0.0-alpha.1" }
-zeroize = { version = "=1.9.0", features = ["derive"] }
+zeroize = { version = "=1.9.1", features = ["derive"] }
 memmap2 = { version = "0.9.11", optional = true }
 region = { version = "4.0.1", optional = true }
 

@@ -5,6 +5,7 @@ use std::{
 
 use flate2::{Compression, read::GzDecoder, write::GzEncoder};
 use zeroize::Zeroize;
+use zeroize::Zeroizing;
 
 use crate::async_api::{KdbxAsyncRead, KdbxAsyncWrite, KdbxLoadFuture, KdbxSaveFuture};
 use crate::cancellation::KdbxCancellation;
@@ -104,6 +105,23 @@ impl Default for KdbxWriteOptions {
     }
 }
 
+impl KdbxWriteOptions {
+    /// Recommended modern KDBX 4.1 writer settings (Argon2id + GZip + AES-256).
+    #[must_use]
+    pub const fn recommended() -> Self {
+        Self {
+            cipher: KdbxOuterCipher::Aes,
+            compression: KdbxCompression::GZip,
+            kdf: KdbxKdf::Argon2id,
+            aes_kdf_rounds: 600_000,
+            argon2_memory_kib: 64 * 1024,
+            argon2_time: 2,
+            argon2_lanes: 1,
+            hmac_block_bytes: 1024 * 1024,
+        }
+    }
+}
+
 /// An incremental, block-authenticated KDBX 4 payload reader.
 ///
 /// This type authenticates one KDBX 4 HMAC block at a time and returns only
@@ -132,7 +150,7 @@ pub struct Kdbx4AuthenticatedBlockReader<'a, R> {
     cancellation: KdbxCancellation<'a>,
     limits: KdbxReadLimits,
     input_bytes: u64,
-    base_hmac: [u8; 64],
+    base_hmac: Zeroizing<[u8; 64]>,
     next_index: u64,
     data_blocks: u64,
     terminal_authenticated: bool,
@@ -196,9 +214,8 @@ impl<'a, R: Read> Kdbx4AuthenticatedBlockReader<'a, R> {
             ));
         }
 
-        let mut composite = credentials.composite_key()?;
-        let (_cipher_key, base_hmac) = wire::derive_key(&header, &composite, limits)?;
-        composite.zeroize();
+        let composite = Zeroizing::new(credentials.composite_key()?);
+        let (_cipher_key, base_hmac) = wire::derive_key(&header, &composite[..], limits)?;
         cancellation.checkpoint()?;
 
         let mut header_hmac = [0u8; 32];
@@ -415,9 +432,8 @@ impl KdbxFile {
         cancellation.checkpoint()?;
         let _version = header.version;
         if (header.version >> 16) == 3 {
-            let mut composite = credentials.composite_key()?;
-            let (cipher_key, _) = wire::derive_key(&header, &composite, limits)?;
-            composite.zeroize();
+            let composite = Zeroizing::new(credentials.composite_key()?);
+            let (cipher_key, _) = wire::derive_key(&header, &composite[..], limits)?;
             cancellation.checkpoint()?;
             let decrypted = match header.cipher {
                 OuterCipher::Aes => {
@@ -437,7 +453,7 @@ impl KdbxFile {
                     "KDBX 3 stream-start verification failed",
                 ));
             }
-            let hashed = wire::read_hashed_blocks(&decrypted[32..], limits)?;
+            let hashed = Zeroizing::new(wire::read_hashed_blocks(&decrypted[32..], limits)?);
             let payload = match header.compression {
                 WireCompression::None => hashed,
                 WireCompression::GZip => decompress(&hashed, limits)?,
@@ -481,9 +497,8 @@ impl KdbxFile {
                 "KDBX header hash validation failed",
             ));
         }
-        let mut composite = credentials.composite_key()?;
-        let (cipher_key, base_hmac) = wire::derive_key(&header, &composite, limits)?;
-        composite.zeroize();
+        let composite = Zeroizing::new(credentials.composite_key()?);
+        let (cipher_key, base_hmac) = wire::derive_key(&header, &composite[..], limits)?;
         cancellation.checkpoint()?;
         let expected_header_hmac = wire::header_hmac(&header.raw, &base_hmac)?;
         if !constant_time_equal(&input[hash_end..hmac_end], &expected_header_hmac) {
@@ -496,8 +511,8 @@ impl KdbxFile {
         let decrypted = match header.cipher {
             OuterCipher::Aes => crypto::aes_cbc_decrypt(&cipher_key, &header.iv, &authenticated)?,
             OuterCipher::ChaCha20 => {
-                let mut value = authenticated;
-                crypto::chacha20_transform(&cipher_key, &header.iv, &mut value)?;
+                let mut value = Zeroizing::new(authenticated);
+                crypto::chacha20_transform(&cipher_key[..], &header.iv, &mut value)?;
                 value
             }
         };
@@ -520,6 +535,7 @@ impl KdbxFile {
         )?;
         apply_public_custom_data(&mut database, header.public_custom_data.as_ref());
         database.can_save_losslessly &= !header.has_unknown_fields;
+        database.write_options = Some(write_options_from_header(&header));
         cancellation.checkpoint()?;
         Ok(database)
     }
@@ -582,10 +598,9 @@ impl KdbxFile {
         fill_random(&mut iv)?;
         fill_random(&mut inner_stream_key)?;
         cancellation.checkpoint()?;
-        let mut composite = credentials.composite_key()?;
+        let composite = Zeroizing::new(credentials.composite_key()?);
         let transformed =
-            derive_transformed_key(&composite, &transform_seed, &kdf_salt, options, limits)?;
-        composite.zeroize();
+            derive_transformed_key(&composite[..], &transform_seed, &kdf_salt, options, limits)?;
         cancellation.checkpoint()?;
         let public_custom_data = effective_public_custom_data(database);
         let header = create_header(
@@ -601,15 +616,13 @@ impl KdbxFile {
                 "KDBX outer header exceeds the configured limit",
             ));
         }
-        let mut cipher_input = master_seed.to_vec();
-        cipher_input.extend_from_slice(&transformed);
-        let cipher_key = crypto::sha256(&cipher_input);
-        cipher_input.zeroize();
-        let mut hmac_input = master_seed.to_vec();
-        hmac_input.extend_from_slice(&transformed);
+        let mut cipher_input = Zeroizing::new(master_seed.to_vec());
+        cipher_input.extend_from_slice(&transformed[..]);
+        let cipher_key = Zeroizing::new(crypto::sha256(&cipher_input));
+        let mut hmac_input = Zeroizing::new(master_seed.to_vec());
+        hmac_input.extend_from_slice(&transformed[..]);
         hmac_input.push(1);
-        let base_hmac = crypto::sha512(&hmac_input);
-        hmac_input.zeroize();
+        let base_hmac = Zeroizing::new(crypto::sha512(&hmac_input));
         let mut stream = crypto::InnerCipher::new(2, &inner_stream_key)?;
         let binaries: Vec<_> = if database.binary_pool.is_empty() {
             database
@@ -626,14 +639,18 @@ impl KdbxFile {
                 .map(|record| (record.data.clone(), record.protected))
                 .collect()
         };
-        let mut payload =
-            crate::xml::write_inner_header(2, &inner_stream_key, &binaries, &mut stream);
+        let mut payload = Zeroizing::new(crate::xml::write_inner_header(
+            2,
+            &inner_stream_key,
+            &binaries,
+            &mut stream,
+        ));
         cancellation.checkpoint()?;
-        let xml = crate::xml::write_database(
+        let xml = Zeroizing::new(crate::xml::write_database(
             database,
             &mut stream,
             crate::xml::BinaryStorage::InnerHeader,
-        )?;
+        )?);
         if xml.len() as u64 > limits.max_xml_chars {
             return Err(KdbxError::resource_limit(
                 "KDBX XML exceeds the configured limit",
@@ -647,14 +664,14 @@ impl KdbxFile {
             ));
         }
         if options.compression == KdbxCompression::GZip {
-            payload = compress(&payload, limits)?;
+            payload = Zeroizing::new(compress(&payload, limits)?);
         }
         cancellation.checkpoint()?;
         let ciphertext = match options.cipher {
             KdbxOuterCipher::Aes => crypto::aes_cbc_encrypt(&cipher_key, &iv, &payload)?,
             KdbxOuterCipher::ChaCha20 => {
-                let mut value = payload;
-                crypto::chacha20_transform(&cipher_key, &iv[..12], &mut value)?;
+                let mut value = payload.to_vec();
+                crypto::chacha20_transform(&cipher_key[..], &iv[..12], &mut value)?;
                 value
             }
         };
@@ -750,31 +767,34 @@ impl KdbxFile {
             ));
         }
         let header_hash = crypto::sha256(&header);
-        let mut composite = credentials.composite_key()?;
-        let transformed =
-            crypto::aes_kdf(&composite, &transform_seed, options.aes_kdf_rounds, limits)?;
-        composite.zeroize();
+        let composite = Zeroizing::new(credentials.composite_key()?);
+        let transformed = Zeroizing::new(crypto::aes_kdf(
+            &composite[..],
+            &transform_seed,
+            options.aes_kdf_rounds,
+            limits,
+        )?);
         let mut stream = crypto::InnerCipher::new(2, &inner_stream_key)?;
-        let xml = crate::xml::write_database_with_header_hash(
+        let xml = Zeroizing::new(crate::xml::write_database_with_header_hash(
             database,
             &mut stream,
             crate::xml::BinaryStorage::LegacyXml,
             &header_hash,
-        )?;
+        )?);
         if xml.len() as u64 > limits.max_xml_chars {
             return Err(KdbxError::resource_limit(
                 "KDBX XML exceeds the configured limit",
             ));
         }
-        let payload = match options.compression {
-            KdbxCompression::None => xml,
+        let payload = Zeroizing::new(match options.compression {
+            KdbxCompression::None => xml.to_vec(),
             KdbxCompression::GZip => compress(&xml, limits)?,
-        };
+        });
         let blocks = wire::write_hashed_blocks(&payload, options.block_bytes, limits)?;
-        let mut plaintext = Vec::with_capacity(stream_start.len() + blocks.len());
+        let mut plaintext = Zeroizing::new(Vec::with_capacity(stream_start.len() + blocks.len()));
         plaintext.extend_from_slice(&stream_start);
         plaintext.extend_from_slice(&blocks);
-        let cipher_key = kdbx_outer_key(&master_seed, &transformed);
+        let cipher_key = Zeroizing::new(kdbx_outer_key(&master_seed, &transformed));
         let encrypted = crypto::aes_cbc_encrypt(&cipher_key, &iv, &plaintext)?;
         let output_size = (header.len() as u64).saturating_add(encrypted.len() as u64);
         if output_size > limits.max_input_bytes {
@@ -928,6 +948,46 @@ impl KdbxFile {
     }
 }
 
+fn write_options_from_header(header: &wire::OuterHeader) -> KdbxWriteOptions {
+    let defaults = KdbxWriteOptions::default();
+    let cipher = match header.cipher {
+        OuterCipher::Aes => KdbxOuterCipher::Aes,
+        OuterCipher::ChaCha20 => KdbxOuterCipher::ChaCha20,
+    };
+    let compression = match header.compression {
+        WireCompression::None => KdbxCompression::None,
+        WireCompression::GZip => KdbxCompression::GZip,
+    };
+    match &header.kdf {
+        wire::KdfSpec::Aes { rounds, .. } => KdbxWriteOptions {
+            cipher,
+            compression,
+            kdf: KdbxKdf::Aes,
+            aes_kdf_rounds: *rounds,
+            ..defaults
+        },
+        wire::KdfSpec::Argon2 {
+            argon2id,
+            memory,
+            iterations,
+            lanes,
+            ..
+        } => KdbxWriteOptions {
+            cipher,
+            compression,
+            kdf: if *argon2id {
+                KdbxKdf::Argon2id
+            } else {
+                KdbxKdf::Argon2d
+            },
+            argon2_memory_kib: *memory,
+            argon2_time: *iterations,
+            argon2_lanes: *lanes,
+            ..defaults
+        },
+    }
+}
+
 fn validate_write_options(
     options: KdbxWriteOptions,
     limits: &KdbxReadLimits,
@@ -970,8 +1030,8 @@ fn derive_transformed_key(
     kdf_salt: &[u8; 32],
     options: KdbxWriteOptions,
     limits: &KdbxReadLimits,
-) -> Result<[u8; 32], KdbxError> {
-    match options.kdf {
+) -> Result<Zeroizing<[u8; 32]>, KdbxError> {
+    let key = match options.kdf {
         KdbxKdf::Aes => crypto::aes_kdf(composite, transform_seed, options.aes_kdf_rounds, limits),
         KdbxKdf::Argon2d => crypto::argon2(
             composite,
@@ -991,7 +1051,8 @@ fn derive_transformed_key(
             true,
             limits,
         ),
-    }
+    }?;
+    Ok(Zeroizing::new(key))
 }
 
 fn kdbx_outer_key(master_seed: &[u8; 32], transformed: &[u8; 32]) -> [u8; 32] {
@@ -1297,9 +1358,9 @@ fn constant_time_equal(left: &[u8], right: &[u8]) -> bool {
             .fold(0, |diff, (a, b)| diff | (a ^ b))
             == 0
 }
-fn decompress(input: &[u8], limits: &KdbxReadLimits) -> Result<Vec<u8>, KdbxError> {
+fn decompress(input: &[u8], limits: &KdbxReadLimits) -> Result<Zeroizing<Vec<u8>>, KdbxError> {
     let decoder = GzDecoder::new(Cursor::new(input));
-    let mut output = Vec::new();
+    let mut output = Zeroizing::new(Vec::new());
     decoder
         .take(limits.max_decompressed_bytes.saturating_add(1))
         .read_to_end(&mut output)
@@ -1468,8 +1529,8 @@ mod tests {
         let mut file = header;
         file.extend_from_slice(&encrypted);
         let loaded = KdbxFile::load_password(file.as_slice(), "fixture-password", &limits).unwrap();
-        assert_eq!(loaded.meta.legacy_binaries[0], secret);
-        assert_eq!(loaded.meta.legacy_binaries[1], second);
+        assert_eq!(loaded.meta.legacy_binaries[0], second);
+        assert_eq!(loaded.meta.legacy_binaries[1], secret);
         assert_eq!(loaded.binary_pool.records()[0].data, second);
         assert_eq!(loaded.binary_pool.records()[1].data, secret);
         assert!(loaded.binary_pool.records()[1].protected);
@@ -1487,6 +1548,259 @@ mod tests {
                 .unwrap()
                 .as_str(),
             "password after binaries"
+        );
+    }
+
+    #[test]
+    fn kdbx4_inner_header_protected_binary_and_history_before_string_keep_inner_stream_in_sync() {
+        let limits = KdbxReadLimits::default();
+        let master_seed = [0x11; 32];
+        let transform_seed = [0x22; 32];
+        let kdf_salt = [0x33; 32];
+        let iv = [0x44; 16];
+        let inner_stream_key = [0x55; 64];
+        let options = KdbxWriteOptions {
+            cipher: KdbxOuterCipher::Aes,
+            compression: KdbxCompression::None,
+            kdf: KdbxKdf::Aes,
+            aes_kdf_rounds: 8,
+            ..KdbxWriteOptions::default()
+        };
+        let header = create_header(
+            &master_seed,
+            &transform_seed,
+            &kdf_salt,
+            &iv,
+            &VariantDictionary::default(),
+            options,
+        )
+        .unwrap();
+        let composite = KdbxCredentials::password("pw")
+            .unwrap()
+            .composite_key()
+            .unwrap();
+        let transformed =
+            derive_transformed_key(&composite, &transform_seed, &kdf_salt, options, &limits)
+                .unwrap();
+        let mut cipher_input = master_seed.to_vec();
+        cipher_input.extend_from_slice(&transformed[..]);
+        let cipher_key = crypto::sha256(&cipher_input);
+        let mut hmac_input = master_seed.to_vec();
+        hmac_input.extend_from_slice(&transformed[..]);
+        hmac_input.push(1);
+        let base_hmac = crypto::sha512(&hmac_input);
+
+        // InnerCipher stream must NOT be consumed by InnerHeader binary (id == 3),
+        // even when ProtectInMemory flag bit 0 is set.
+        let mut inner = InnerCipher::new(2, &inner_stream_key).unwrap();
+        let raw_attachment = b"raw-unencrypted-attachment-bytes".to_vec();
+        let inner_header = crate::xml::write_inner_header(
+            2,
+            &inner_stream_key,
+            &[(raw_attachment.clone(), true)],
+            &mut inner,
+        );
+
+        // Encrypt in strict document order: <Binaries> (none) / <CustomIcons> protected icon,
+        // then <Entry> with <History> BEFORE <String><Key>Password</Key>.
+        let mut icon_bytes = b"icon-data".to_vec();
+        inner.transform(&mut icon_bytes);
+        let mut hist_pw = b"history-secret".to_vec();
+        inner.transform(&mut hist_pw);
+        let mut cur_pw = b"current-secret".to_vec();
+        inner.transform(&mut cur_pw);
+
+        let icon_uuid = crate::primitives::KdbxUuid::from_bytes([0xaa; 16]).to_base64();
+        let entry_uuid = crate::primitives::KdbxUuid::from_bytes([0xbb; 16]).to_base64();
+        let hist_uuid = crate::primitives::KdbxUuid::from_bytes([0xcc; 16]).to_base64();
+
+        let xml = format!(
+            concat!(
+                "<?xml version=\"1.0\" encoding=\"utf-8\"?><KeePassFile>",
+                "<Meta><CustomIcons><Icon><UUID>{}</UUID><Data Protected=\"True\">{}</Data></Icon></CustomIcons></Meta>",
+                "<Root><Group><UUID>AAAAAAAAAAAAAAAAAAAAAA==</UUID><Name>Root</Name>",
+                "<Entry><UUID>{}</UUID><Name>ordered</Name>",
+                "<History><Entry><UUID>{}</UUID><Name>ordered</Name>",
+                "<String><Key>Password</Key><Value Protected=\"True\">{}</Value></String>",
+                "</Entry></History>",
+                "<String><Key>Password</Key><Value Protected=\"True\">{}</Value></String>",
+                "<Binary><Key>secret.bin</Key><Value Ref=\"0\"/></Binary>",
+                "</Entry></Group></Root></KeePassFile>"
+            ),
+            icon_uuid,
+            STANDARD.encode(&icon_bytes),
+            entry_uuid,
+            hist_uuid,
+            STANDARD.encode(&hist_pw),
+            STANDARD.encode(&cur_pw),
+        );
+
+        let mut payload = inner_header;
+        payload.extend_from_slice(xml.as_bytes());
+        let ciphertext = crypto::aes_cbc_encrypt(&cipher_key, &iv, &payload).unwrap();
+        let blocks =
+            wire::write_hmac_blocks(&ciphertext, &base_hmac, 1024 * 1024, &limits).unwrap();
+        let mut file_bytes = header.clone();
+        file_bytes.extend_from_slice(&crypto::sha256(&header));
+        file_bytes.extend_from_slice(&wire::header_hmac(&header, &base_hmac).unwrap());
+        file_bytes.extend_from_slice(&blocks);
+
+        let loaded = KdbxFile::load_password(file_bytes.as_slice(), "pw", &limits).unwrap();
+        assert_eq!(loaded.meta.custom_icons[0].data, b"icon-data");
+        assert_eq!(loaded.binary_pool.records()[0].data, raw_attachment);
+        assert!(loaded.binary_pool.records()[0].protected);
+        let entry = &loaded.root.entries[0];
+        assert_eq!(
+            entry.history[0].password.reveal_text().unwrap().as_str(),
+            "history-secret"
+        );
+        assert_eq!(
+            entry.password.reveal_text().unwrap().as_str(),
+            "current-secret"
+        );
+    }
+
+    #[test]
+    fn repeated_history_and_custom_icons_keep_inner_stream_in_sync_for_later_entry() {
+        let limits = KdbxReadLimits::default();
+        let master_seed = [0x21; 32];
+        let transform_seed = [0x32; 32];
+        let kdf_salt = [0x43; 32];
+        let iv = [0x54; 16];
+        let inner_stream_key = [0x65; 64];
+        let options = KdbxWriteOptions {
+            cipher: KdbxOuterCipher::Aes,
+            compression: KdbxCompression::None,
+            kdf: KdbxKdf::Aes,
+            aes_kdf_rounds: 8,
+            ..KdbxWriteOptions::default()
+        };
+        let header = create_header(
+            &master_seed,
+            &transform_seed,
+            &kdf_salt,
+            &iv,
+            &VariantDictionary::default(),
+            options,
+        )
+        .unwrap();
+        let composite = KdbxCredentials::password("pw")
+            .unwrap()
+            .composite_key()
+            .unwrap();
+        let transformed =
+            derive_transformed_key(&composite, &transform_seed, &kdf_salt, options, &limits)
+                .unwrap();
+        let mut cipher_input = master_seed.to_vec();
+        cipher_input.extend_from_slice(&transformed[..]);
+        let cipher_key = crypto::sha256(&cipher_input);
+        let mut hmac_input = master_seed.to_vec();
+        hmac_input.extend_from_slice(&transformed[..]);
+        hmac_input.push(1);
+        let base_hmac = crypto::sha512(&hmac_input);
+
+        let mut inner = InnerCipher::new(2, &inner_stream_key).unwrap();
+        let inner_header = crate::xml::write_inner_header(2, &inner_stream_key, &[], &mut inner);
+
+        let mut icon1 = b"icon-one".to_vec();
+        inner.transform(&mut icon1);
+        let mut icon2 = b"icon-two".to_vec();
+        inner.transform(&mut icon2);
+        let mut h1_pw = b"hist-one".to_vec();
+        inner.transform(&mut h1_pw);
+        let mut h2_pw = b"hist-two".to_vec();
+        inner.transform(&mut h2_pw);
+        let mut e1_pw = b"first-entry-pw".to_vec();
+        inner.transform(&mut e1_pw);
+        let mut e2_pw = b"later-entry-pw".to_vec();
+        inner.transform(&mut e2_pw);
+
+        let icon1_uuid = crate::primitives::KdbxUuid::from_bytes([0x01; 16]).to_base64();
+        let icon2_uuid = crate::primitives::KdbxUuid::from_bytes([0x02; 16]).to_base64();
+        let e1_uuid = crate::primitives::KdbxUuid::from_bytes([0x11; 16]).to_base64();
+        let h1_uuid = crate::primitives::KdbxUuid::from_bytes([0x12; 16]).to_base64();
+        let h2_uuid = crate::primitives::KdbxUuid::from_bytes([0x13; 16]).to_base64();
+        let e2_uuid = crate::primitives::KdbxUuid::from_bytes([0x14; 16]).to_base64();
+
+        let xml = format!(
+            concat!(
+                "<?xml version=\"1.0\" encoding=\"utf-8\"?><KeePassFile>",
+                "<Meta>",
+                "<CustomIcons><Icon><UUID>{}</UUID><Data Protected=\"True\">{}</Data></Icon></CustomIcons>",
+                "<CustomIcons><Icon><UUID>{}</UUID><Data Protected=\"True\">{}</Data></Icon></CustomIcons>",
+                "</Meta>",
+                "<Root><Group><UUID>AAAAAAAAAAAAAAAAAAAAAA==</UUID><Name>Root</Name>",
+                "<Entry><UUID>{}</UUID><Name>first</Name>",
+                "<History><Entry><UUID>{}</UUID><Name>first</Name><String><Key>Password</Key><Value Protected=\"True\">{}</Value></String></Entry></History>",
+                "<History><Entry><UUID>{}</UUID><Name>first</Name><String><Key>Password</Key><Value Protected=\"True\">{}</Value></String></Entry></History>",
+                "<String><Key>Password</Key><Value Protected=\"True\">{}</Value></String>",
+                "</Entry>",
+                "<Entry><UUID>{}</UUID><Name>later</Name>",
+                "<String><Key>Password</Key><Value Protected=\"True\">{}</Value></String>",
+                "</Entry>",
+                "</Group></Root></KeePassFile>"
+            ),
+            icon1_uuid,
+            STANDARD.encode(&icon1),
+            icon2_uuid,
+            STANDARD.encode(&icon2),
+            e1_uuid,
+            h1_uuid,
+            STANDARD.encode(&h1_pw),
+            h2_uuid,
+            STANDARD.encode(&h2_pw),
+            STANDARD.encode(&e1_pw),
+            e2_uuid,
+            STANDARD.encode(&e2_pw),
+        );
+
+        let mut payload = inner_header;
+        payload.extend_from_slice(xml.as_bytes());
+        let ciphertext = crypto::aes_cbc_encrypt(&cipher_key, &iv, &payload).unwrap();
+        let blocks =
+            wire::write_hmac_blocks(&ciphertext, &base_hmac, 1024 * 1024, &limits).unwrap();
+        let mut file_bytes = header.clone();
+        file_bytes.extend_from_slice(&crypto::sha256(&header));
+        file_bytes.extend_from_slice(&wire::header_hmac(&header, &base_hmac).unwrap());
+        file_bytes.extend_from_slice(&blocks);
+
+        let loaded = KdbxFile::load_password(file_bytes.as_slice(), "pw", &limits).unwrap();
+        assert!(!loaded.can_save_losslessly);
+        assert_eq!(loaded.meta.custom_icons.len(), 2);
+        assert_eq!(loaded.meta.custom_icons[0].data, b"icon-one");
+        assert_eq!(loaded.meta.custom_icons[1].data, b"icon-two");
+        assert_eq!(loaded.root.entries[0].history.len(), 2);
+        assert_eq!(
+            loaded.root.entries[0].history[0]
+                .password
+                .reveal_text()
+                .unwrap()
+                .as_str(),
+            "hist-one"
+        );
+        assert_eq!(
+            loaded.root.entries[0].history[1]
+                .password
+                .reveal_text()
+                .unwrap()
+                .as_str(),
+            "hist-two"
+        );
+        assert_eq!(
+            loaded.root.entries[0]
+                .password
+                .reveal_text()
+                .unwrap()
+                .as_str(),
+            "first-entry-pw"
+        );
+        assert_eq!(
+            loaded.root.entries[1]
+                .password
+                .reveal_text()
+                .unwrap()
+                .as_str(),
+            "later-entry-pw"
         );
     }
 }

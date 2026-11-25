@@ -8,6 +8,7 @@ use quick_xml::Reader;
 use quick_xml::XmlVersion;
 use quick_xml::events::{BytesStart, Event};
 use zeroize::Zeroize;
+use zeroize::Zeroizing;
 
 use crate::crypto::InnerCipher;
 use crate::error::KdbxError;
@@ -57,6 +58,11 @@ fn parse_tree(data: &[u8], limits: &KdbxReadLimits) -> Result<XmlNode, KdbxError
                 if let Some(parent) = stack.last_mut() {
                     parent.children.push(node);
                 } else {
+                    if root.is_some() {
+                        return Err(KdbxError::malformed(
+                            "KDBX XML must contain exactly one document element",
+                        ));
+                    }
                     root = Some(node);
                 }
             }
@@ -80,11 +86,23 @@ fn parse_tree(data: &[u8], limits: &KdbxReadLimits) -> Result<XmlNode, KdbxError
                     parent
                         .text
                         .push_str(&text.xml_content(XmlVersion::Implicit1_0));
+                } else if !text
+                    .xml_content(XmlVersion::Implicit1_0)
+                    .chars()
+                    .all(is_xml_whitespace)
+                {
+                    return Err(KdbxError::malformed(
+                        "non-whitespace text outside KDBX XML document element",
+                    ));
                 }
             }
             Event::CData(data) => {
                 if let Some(parent) = stack.last_mut() {
                     parent.text.push_str(data.as_ref());
+                } else {
+                    return Err(KdbxError::malformed(
+                        "CDATA outside KDBX XML document element",
+                    ));
                 }
             }
             Event::End(_) => {
@@ -94,6 +112,11 @@ fn parse_tree(data: &[u8], limits: &KdbxReadLimits) -> Result<XmlNode, KdbxError
                 if let Some(parent) = stack.last_mut() {
                     parent.children.push(node);
                 } else {
+                    if root.is_some() {
+                        return Err(KdbxError::malformed(
+                            "KDBX XML must contain exactly one document element",
+                        ));
+                    }
                     root = Some(node);
                 }
             }
@@ -117,6 +140,10 @@ fn parse_tree(data: &[u8], limits: &KdbxReadLimits) -> Result<XmlNode, KdbxError
                 };
                 if let Some(parent) = stack.last_mut() {
                     parent.text.push_str(&resolved);
+                } else {
+                    return Err(KdbxError::malformed(
+                        "entity reference outside KDBX XML document element",
+                    ));
                 }
             }
             Event::DocType(_) => {
@@ -131,6 +158,10 @@ fn parse_tree(data: &[u8], limits: &KdbxReadLimits) -> Result<XmlNode, KdbxError
         return Err(KdbxError::malformed("unterminated KDBX XML"));
     }
     root.ok_or_else(|| KdbxError::malformed("KDBX XML has no document element"))
+}
+
+fn is_xml_whitespace(character: char) -> bool {
+    matches!(character, ' ' | '\t' | '\n' | '\r')
 }
 
 fn node_from_start(start: &BytesStart<'_>) -> Result<XmlNode, KdbxError> {
@@ -226,6 +257,7 @@ fn analyze_losslessness(root: &XmlNode) -> Result<bool, KdbxError> {
             "MemoryProtection" => &[
                 "ProtectTitle",
                 "ProtectUserName",
+                "ProtectUsername",
                 "ProtectPassword",
                 "ProtectURL",
                 "ProtectNotes",
@@ -425,6 +457,14 @@ pub(crate) fn parse_database(
         }
     }
     resolve_attachments(&database.root, &database.binary_pool)?;
+    if legacy_binary_references {
+        database.meta.legacy_binaries = database
+            .binary_pool
+            .records()
+            .iter()
+            .map(|record| record.data.clone())
+            .collect();
+    }
     Ok(database)
 }
 
@@ -436,121 +476,162 @@ fn parse_meta(
     expected_header_hash: Option<&[u8]>,
     limits: &KdbxReadLimits,
 ) -> Result<(), KdbxError> {
-    let mut meta = KeePassMeta {
-        generator: text(node, "Generator").unwrap_or_default().into(),
-        name: text(node, "DatabaseName").unwrap_or_default().into(),
-        description: text(node, "DatabaseDescription").unwrap_or_default().into(),
-        default_username: text(node, "DefaultUserName").unwrap_or_default().into(),
-        ..KeePassMeta::default()
-    };
-    if let Some(value) = text(node, "HeaderHash") {
-        let actual = STANDARD
-            .decode(value)
-            .map_err(|_| KdbxError::malformed("invalid KDBX HeaderHash"))?;
-        if let Some(expected) = expected_header_hash {
-            if !constant_time_equal(&actual, expected) {
-                return Err(KdbxError::new(
-                    crate::KdbxFailureKind::Authentication,
-                    "KDBX 3 header hash validation failed",
-                ));
+    let mut meta = KeePassMeta::default();
+    let mut seen = std::collections::BTreeSet::new();
+    for child_node in &node.children {
+        match child_node.name.as_str() {
+            "CustomIcons" => {
+                for icon in children(child_node, "Icon") {
+                    meta.custom_icons
+                        .push(parse_custom_icon(icon, stream, limits)?);
+                }
+                continue;
             }
+            "Binaries" => {
+                meta.legacy_binaries.extend(parse_legacy_binaries(
+                    child_node,
+                    stream,
+                    database,
+                    legacy_references,
+                    limits,
+                )?);
+                continue;
+            }
+            _ => {}
         }
-    } else if expected_header_hash.is_some() {
+        if !seen.insert(child_node.name.as_str()) {
+            continue;
+        }
+        let value = child_node.text.as_str();
+        match child_node.name.as_str() {
+            "Generator" => meta.generator = value.into(),
+            "DatabaseName" => meta.name = value.into(),
+            "DatabaseDescription" => meta.description = value.into(),
+            "DefaultUserName" => meta.default_username = value.into(),
+            "HeaderHash" => {
+                let actual = STANDARD
+                    .decode(value)
+                    .map_err(|_| KdbxError::malformed("invalid KDBX HeaderHash"))?;
+                if let Some(expected) = expected_header_hash {
+                    if !constant_time_equal(&actual, expected) {
+                        return Err(KdbxError::new(
+                            crate::KdbxFailureKind::Authentication,
+                            "KDBX 3 header hash validation failed",
+                        ));
+                    }
+                }
+            }
+            "Times" => meta.times = parse_times(child_node)?,
+            "SettingsChanged" => meta.settings_changed = Some(parse_timestamp(value)?),
+            "DatabaseNameChanged" => meta.database_name_changed = Some(parse_timestamp(value)?),
+            "DatabaseDescriptionChanged" => {
+                meta.database_description_changed = Some(parse_timestamp(value)?);
+            }
+            "DefaultUserNameChanged" => {
+                meta.default_username_changed = Some(parse_timestamp(value)?);
+            }
+            "MasterKeyChanged" => meta.master_key_changed = Some(parse_timestamp(value)?),
+            "MaintenanceHistoryDays" => {
+                meta.maintenance_history_days = value
+                    .parse()
+                    .map_err(|_| KdbxError::malformed("invalid MaintenanceHistoryDays"))?;
+            }
+            "Color" => meta.color = KdbxColor::parse(value)?,
+            "MasterKeyChangeRec" => {
+                meta.master_key_change_rec = value
+                    .parse()
+                    .map_err(|_| KdbxError::malformed("invalid MasterKeyChangeRec"))?;
+            }
+            "MasterKeyChangeForce" => {
+                meta.master_key_change_force = value
+                    .parse()
+                    .map_err(|_| KdbxError::malformed("invalid MasterKeyChangeForce"))?;
+            }
+            "MasterKeyChangeForceOnce" => meta.master_key_change_force_once = value == "True",
+            "RecycleBinUUID" => meta.recycle_bin_uuid = KdbxUuid::from_base64(value)?,
+            "RecycleBinChanged" => meta.recycle_bin_changed = Some(parse_timestamp(value)?),
+            "EntryTemplatesGroup" => meta.templates_uuid = KdbxUuid::from_base64(value)?,
+            "EntryTemplatesGroupChanged" => meta.templates_changed = Some(parse_timestamp(value)?),
+            "LastSelectedGroup" => meta.selected_group_uuid = KdbxUuid::from_base64(value)?,
+            "LastTopVisibleGroup" => meta.top_visible_group_uuid = KdbxUuid::from_base64(value)?,
+            "MemoryProtection" => {
+                meta.memory_protection = true;
+                meta.protect_password =
+                    memory_protection_value(child_node, "ProtectPassword", None)?;
+                meta.protect_title = memory_protection_value(child_node, "ProtectTitle", None)?;
+                meta.protect_username = memory_protection_value(
+                    child_node,
+                    "ProtectUserName",
+                    Some("ProtectUsername"),
+                )?;
+                meta.protect_url = memory_protection_value(child_node, "ProtectURL", None)?;
+                meta.protect_notes = memory_protection_value(child_node, "ProtectNotes", None)?;
+            }
+            "HistoryMaxItems" => {
+                meta.history_max_items = Some(parse_history_limit(value, i64::from(i32::MAX))?);
+            }
+            "HistoryMaxSize" => {
+                meta.history_max_size = Some(parse_history_limit(value, i64::MAX)?);
+            }
+            "RecycleBinEnabled" => meta.recycle_bin_enabled = value == "True",
+            "CustomData" => meta.custom_data = parse_custom_data(child_node, true)?,
+            _ => {}
+        }
+    }
+    if expected_header_hash.is_some() && !seen.contains("HeaderHash") {
         return Err(KdbxError::malformed(
             "KDBX 3 XML is missing the required HeaderHash",
         ));
     }
-    if let Some(times) = child(node, "Times") {
-        meta.times = parse_times(times)?;
-    }
-    if let Some(value) = text(node, "SettingsChanged") {
-        meta.settings_changed = Some(parse_timestamp(value)?);
-    }
-    if let Some(value) = text(node, "DatabaseNameChanged") {
-        meta.database_name_changed = Some(parse_timestamp(value)?);
-    }
-    if let Some(value) = text(node, "DatabaseDescriptionChanged") {
-        meta.database_description_changed = Some(parse_timestamp(value)?);
-    }
-    if let Some(value) = text(node, "DefaultUserNameChanged") {
-        meta.default_username_changed = Some(parse_timestamp(value)?);
-    }
-    if let Some(value) = text(node, "MasterKeyChanged") {
-        meta.master_key_changed = Some(parse_timestamp(value)?);
-    }
-    if let Some(value) = text(node, "MaintenanceHistoryDays") {
-        meta.maintenance_history_days = value
-            .parse()
-            .map_err(|_| KdbxError::malformed("invalid MaintenanceHistoryDays"))?;
-    }
-    if let Some(value) = text(node, "Color") {
-        meta.color = KdbxColor::parse(value)?;
-    }
-    if let Some(value) = text(node, "MasterKeyChangeRec") {
-        meta.master_key_change_rec = value
-            .parse()
-            .map_err(|_| KdbxError::malformed("invalid MasterKeyChangeRec"))?;
-    }
-    if let Some(value) = text(node, "MasterKeyChangeForce") {
-        meta.master_key_change_force = value
-            .parse()
-            .map_err(|_| KdbxError::malformed("invalid MasterKeyChangeForce"))?;
-    }
-    if let Some(value) = text(node, "MasterKeyChangeForceOnce") {
-        meta.master_key_change_force_once = value == "True";
-    }
-    if let Some(value) = text(node, "RecycleBinUUID") {
-        meta.recycle_bin_uuid = KdbxUuid::from_base64(value)?;
-    }
-    if let Some(value) = text(node, "RecycleBinChanged") {
-        meta.recycle_bin_changed = Some(parse_timestamp(value)?);
-    }
-    if let Some(value) = text(node, "EntryTemplatesGroup") {
-        meta.templates_uuid = KdbxUuid::from_base64(value)?;
-    }
-    if let Some(value) = text(node, "EntryTemplatesGroupChanged") {
-        meta.templates_changed = Some(parse_timestamp(value)?);
-    }
-    if let Some(value) = text(node, "LastSelectedGroup") {
-        meta.selected_group_uuid = KdbxUuid::from_base64(value)?;
-    }
-    if let Some(value) = text(node, "LastTopVisibleGroup") {
-        meta.top_visible_group_uuid = KdbxUuid::from_base64(value)?;
-    }
-    if let Some(memory) = child(node, "MemoryProtection") {
-        meta.memory_protection = true;
-        meta.protect_password =
-            text(memory, "ProtectPassword").is_some_and(|value| value == "True");
-        meta.protect_title = text(memory, "ProtectTitle").is_some_and(|value| value == "True");
-        meta.protect_username =
-            text(memory, "ProtectUsername").is_some_and(|value| value == "True");
-        meta.protect_url = text(memory, "ProtectURL").is_some_and(|value| value == "True");
-        meta.protect_notes = text(memory, "ProtectNotes").is_some_and(|value| value == "True");
-    }
-    if let Some(value) = text(node, "HistoryMaxItems") {
-        meta.history_max_items = value.parse().ok();
-    }
-    if let Some(value) = text(node, "HistoryMaxSize") {
-        meta.history_max_size = value.parse().ok();
-    }
-    if let Some(value) = text(node, "RecycleBinEnabled") {
-        meta.recycle_bin_enabled = value == "True";
-    }
-    if let Some(custom_data) = child(node, "CustomData") {
-        meta.custom_data = parse_custom_data(custom_data, true)?;
-    }
-    if let Some(icons) = child(node, "CustomIcons") {
-        for icon in children(icons, "Icon") {
-            meta.custom_icons
-                .push(parse_custom_icon(icon, stream, limits)?);
-        }
-    }
-    if let Some(binaries) = child(node, "Binaries") {
-        meta.legacy_binaries =
-            parse_legacy_binaries(binaries, stream, database, legacy_references, limits)?;
-    }
     database.meta = meta;
     Ok(())
+}
+
+fn parse_history_limit(value: &str, maximum: i64) -> Result<i64, KdbxError> {
+    let digits = value.strip_prefix('-').unwrap_or(value);
+    if digits.is_empty() || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Err(KdbxError::malformed("invalid KeePass history limit"));
+    }
+    let value = value
+        .parse::<i64>()
+        .map_err(|_| KdbxError::malformed("invalid KeePass history limit"))?;
+    if value < -1 || value > maximum {
+        return Err(KdbxError::malformed(
+            "KeePass history limit is out of range",
+        ));
+    }
+    Ok(value)
+}
+
+fn memory_protection_value(
+    node: &XmlNode,
+    canonical: &str,
+    alias: Option<&str>,
+) -> Result<bool, KdbxError> {
+    fn parse(value: &str) -> Result<bool, KdbxError> {
+        match value {
+            "True" | "true" | "1" => Ok(true),
+            "False" | "false" | "0" => Ok(false),
+            _ => Err(KdbxError::malformed(
+                "invalid KeePass memory-protection boolean",
+            )),
+        }
+    }
+
+    let canonical_value = text(node, canonical).map(parse).transpose()?;
+    let alias_value = alias
+        .and_then(|name| text(node, name))
+        .map(parse)
+        .transpose()?;
+    if canonical_value
+        .zip(alias_value)
+        .is_some_and(|(left, right)| left != right)
+    {
+        return Err(KdbxError::malformed(
+            "conflicting KeePass username protection settings",
+        ));
+    }
+    Ok(canonical_value.or(alias_value).unwrap_or(false))
 }
 
 fn parse_custom_icon(
@@ -601,11 +682,11 @@ fn parse_legacy_binaries(
             data = decompress_binary(&data, limits)?;
         }
         check_binary_size(data.len(), limits)?;
-        legacy.push(data.clone());
         decoded.push((id, data, protected));
     }
     decoded.sort_by_key(|(id, _, _)| *id);
     for (id, data, protected) in decoded {
+        legacy.push(data.clone());
         let index = add_binary(&mut database.binary_pool, data, protected, limits)?;
         legacy_references.insert(id, index);
     }
@@ -761,6 +842,9 @@ fn parse_group(
             .parse()
             .map_err(|_| KdbxError::malformed("invalid group IconID"))?;
     }
+    if let Some(value) = text(node, "CustomIconUUID") {
+        group.custom_icon_id = KdbxUuid::from_base64(value)?;
+    }
     if let Some(value) = text(node, "Tags") {
         group.tags = value
             .split(';')
@@ -850,111 +934,124 @@ fn parse_entry(
         ],
     )?;
     let mut entry = Entry::new(text(node, "Name").unwrap_or("Entry"));
-    if let Some(value) = text(node, "UUID") {
-        entry.id = KdbxUuid::from_base64(value)?;
-    }
-    if let Some(value) = text(node, "OverrideURL") {
-        entry.url = value.into();
-    }
-    if let Some(value) = text(node, "IconID") {
-        entry.icon_id = value
-            .parse()
-            .map_err(|_| KdbxError::malformed("invalid entry IconID"))?;
-    }
-    if let Some(value) = text(node, "CustomIconUUID") {
-        entry.custom_icon_id = KdbxUuid::from_base64(value)?;
-    }
-    if let Some(value) = text(node, "ForegroundColor") {
-        entry.foreground_color = KdbxColor::parse(value)?;
-    }
-    if let Some(value) = text(node, "BackgroundColor") {
-        entry.background_color = KdbxColor::parse(value)?;
-    }
-    if let Some(value) = text(node, "QualityCheck") {
-        entry.quality_check = Some(value == "True");
-    }
-    if let Some(value) = text(node, "PreviousParentGroup") {
-        entry.previous_parent_group_id = KdbxUuid::from_base64(value)?;
-    }
-    if let Some(custom) = child(node, "CustomData") {
-        entry.custom_data = parse_custom_data(custom, false)?;
-    }
-    if let Some(value) = text(node, "Tags") {
-        entry.tags = value
-            .split(';')
-            .filter(|tag| !tag.is_empty())
-            .map(str::to_owned)
-            .collect();
-    }
-    if let Some(times) = child(node, "Times") {
-        entry.times = parse_times(times)?;
-    }
-    for string_node in children(node, "String") {
-        let field = parse_field(string_node, stream)?;
-        if let Ok(value) = field.value.reveal_text() {
-            let value = value.as_str().to_owned();
-            match field.key.as_str() {
-                "UserName" => entry.username = value,
-                "URL" => entry.url = value,
-                "Password" => entry.password = field.value.clone(),
-                _ => {}
+    let mut field_names = std::collections::BTreeSet::new();
+    let mut seen = std::collections::BTreeSet::new();
+    // KDBX 4 inner protected streams are consumed in strict document order, so
+    // String, Binary, and History children must be visited in exact XML order.
+    for child_node in &node.children {
+        match child_node.name.as_str() {
+            "String" => {
+                let field = parse_field(child_node, stream)?;
+                if !field_names.insert(field.key.clone()) {
+                    return Err(KdbxError::malformed("duplicate KeePass entry String field"));
+                }
+                match field.key.as_str() {
+                    "Password" => entry.password = field.value.clone(),
+                    "Title" | "UserName" | "URL" | "Notes" => {
+                        if let Ok(value) = field.value.reveal_text() {
+                            let value = value.as_str().to_owned();
+                            match field.key.as_str() {
+                                "Title" => entry.title = value,
+                                "UserName" => entry.username = value,
+                                "URL" => entry.url = value,
+                                "Notes" => entry.notes = value,
+                                _ => unreachable!("matched standard text projection"),
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+                entry.set_field(field);
             }
-        }
-        entry.set_field(field);
-    }
-    for binary_node in children(node, "Binary") {
-        let name = required_text(binary_node, "Key")?;
-        let value = child(binary_node, "Value")
-            .ok_or_else(|| KdbxError::malformed("Binary is missing Value"))?;
-        let reference = if let Some(reference) = value.attrs.get("Ref") {
-            let id = reference
-                .parse::<u32>()
-                .map_err(|_| KdbxError::malformed("invalid Binary Ref"))?;
-            if legacy_binary_references {
-                *legacy_references.get(&id).ok_or_else(|| {
-                    KdbxError::malformed("attachment references a missing legacy binary")
-                })?
-            } else {
-                id as usize
+            "Binary" => {
+                let name = required_text(child_node, "Key")?;
+                let value = child(child_node, "Value")
+                    .ok_or_else(|| KdbxError::malformed("Binary is missing Value"))?;
+                let reference = if let Some(reference) = value.attrs.get("Ref") {
+                    let id = reference
+                        .parse::<u32>()
+                        .map_err(|_| KdbxError::malformed("invalid Binary Ref"))?;
+                    if legacy_binary_references {
+                        *legacy_references.get(&id).ok_or_else(|| {
+                            KdbxError::malformed("attachment references a missing legacy binary")
+                        })?
+                    } else {
+                        id as usize
+                    }
+                } else {
+                    let data = decode_xml_binary(value, stream, limits)?;
+                    add_binary(pool, data, xml_bool(value, "Protected")?, limits)?
+                };
+                entry.attachments.push(Attachment { name, reference });
             }
-        } else {
-            let data = decode_xml_binary(value, stream, limits)?;
-            add_binary(pool, data, xml_bool(value, "Protected")?, limits)?
-        };
-        entry.attachments.push(Attachment { name, reference });
-    }
-    if let Some(auto) = child(node, "AutoType") {
-        let associations = children(auto, "Association")
-            .map(|association| AutoTypeAssociation {
-                window: text(association, "Window").unwrap_or_default().into(),
-                keystrokes: text(association, "KeystrokeSequence")
-                    .or_else(|| text(association, "Keystrokes"))
-                    .unwrap_or_default()
-                    .into(),
-            })
-            .collect();
-        let obfuscated = if let Some(value) = text(auto, "Obfuscated") {
-            Some(value == "True" || value == "true" || value == "1")
-        } else {
-            text(auto, "DataTransferObfuscation").map(|value| value != "0")
-        };
-        entry.auto_type = AutoType {
-            enabled: text(auto, "Enabled").map(|v| v == "True"),
-            obfuscated,
-            default_sequence: text(auto, "DefaultSequence").unwrap_or_default().into(),
-            associations,
-        };
-    }
-    if let Some(history) = child(node, "History") {
-        for snapshot in children(history, "Entry") {
-            entry.history.push(parse_entry(
-                snapshot,
-                stream,
-                pool,
-                legacy_references,
-                legacy_binary_references,
-                limits,
-            )?);
+            "History" => {
+                for snapshot in children(child_node, "Entry") {
+                    entry.history.push(parse_entry(
+                        snapshot,
+                        stream,
+                        pool,
+                        legacy_references,
+                        legacy_binary_references,
+                        limits,
+                    )?);
+                }
+            }
+            other => {
+                if !seen.insert(other) {
+                    continue;
+                }
+                let value = child_node.text.as_str();
+                match other {
+                    "UUID" => entry.id = KdbxUuid::from_base64(value)?,
+                    "OverrideURL" => entry.override_url = value.into(),
+                    "IconID" => {
+                        entry.icon_id = value
+                            .parse()
+                            .map_err(|_| KdbxError::malformed("invalid entry IconID"))?;
+                    }
+                    "CustomIconUUID" => entry.custom_icon_id = KdbxUuid::from_base64(value)?,
+                    "ForegroundColor" => entry.foreground_color = KdbxColor::parse(value)?,
+                    "BackgroundColor" => entry.background_color = KdbxColor::parse(value)?,
+                    "QualityCheck" => entry.quality_check = Some(value == "True"),
+                    "PreviousParentGroup" => {
+                        entry.previous_parent_group_id = KdbxUuid::from_base64(value)?;
+                    }
+                    "CustomData" => entry.custom_data = parse_custom_data(child_node, false)?,
+                    "Tags" => {
+                        entry.tags = value
+                            .split(';')
+                            .filter(|tag| !tag.is_empty())
+                            .map(str::to_owned)
+                            .collect();
+                    }
+                    "Times" => entry.times = parse_times(child_node)?,
+                    "AutoType" => {
+                        let associations = children(child_node, "Association")
+                            .map(|association| AutoTypeAssociation {
+                                window: text(association, "Window").unwrap_or_default().into(),
+                                keystrokes: text(association, "KeystrokeSequence")
+                                    .or_else(|| text(association, "Keystrokes"))
+                                    .unwrap_or_default()
+                                    .into(),
+                            })
+                            .collect();
+                        let obfuscated = if let Some(value) = text(child_node, "Obfuscated") {
+                            Some(value == "True" || value == "true" || value == "1")
+                        } else {
+                            text(child_node, "DataTransferObfuscation").map(|value| value != "0")
+                        };
+                        entry.auto_type = AutoType {
+                            enabled: text(child_node, "Enabled").map(|v| v == "True"),
+                            obfuscated,
+                            default_sequence: text(child_node, "DefaultSequence")
+                                .unwrap_or_default()
+                                .into(),
+                            associations,
+                        };
+                    }
+                    _ => {}
+                }
+            }
         }
     }
     Ok(entry)
@@ -1052,7 +1149,7 @@ pub(crate) fn write_inner_header(
     stream_id: u32,
     stream_key: &[u8],
     binaries: &[(Vec<u8>, bool)],
-    stream: &mut InnerCipher,
+    _stream: &mut InnerCipher,
 ) -> Vec<u8> {
     let mut output = Vec::new();
     write_field(&mut output, 1, &stream_id.to_le_bytes());
@@ -1061,9 +1158,6 @@ pub(crate) fn write_inner_header(
         let mut value = Vec::with_capacity(data.len() + 1);
         value.push(u8::from(*protected));
         value.extend_from_slice(data);
-        if *protected {
-            stream.transform(&mut value[1..]);
-        }
         write_field(&mut output, 3, &value);
     }
     write_field(&mut output, 0, &[]);
@@ -1094,20 +1188,22 @@ impl KdbxXml {
     /// Returns unsupported when protected fields or binaries require a KDBX
     /// inner stream.
     pub fn export(database: &KeePassDatabase) -> Result<Vec<u8>, KdbxError> {
-        if !database.public_custom_data.items().is_empty()
-            || !database.typed_public_custom_data.is_empty()
-        {
-            return Err(KdbxError::unsupported(
-                "plain XML cannot represent public outer-header custom data",
-            ));
-        }
-        if has_protected_values(database) {
-            return Err(KdbxError::unsupported(
-                "plain XML cannot represent protected values",
-            ));
-        }
-        let mut stream = InnerCipher::new(2, &[0; 64])?;
-        write_database(database, &mut stream, BinaryStorage::LegacyXml)
+        export_xml(database, false)
+    }
+
+    /// Exports plain XML like [`KdbxXml::export`], writing protected field
+    /// values as plaintext instead of rejecting the document.
+    ///
+    /// This explicit path is intended only for callers that have separately
+    /// obtained authorization to create a plaintext export. Protected binary
+    /// data and other unsupported model data remain rejected.
+    ///
+    /// # Errors
+    ///
+    /// Returns unsupported when binary data or other model data cannot be
+    /// represented, or an error if revealing a field fails.
+    pub fn export_allow_plaintext(database: &KeePassDatabase) -> Result<Vec<u8>, KdbxError> {
+        export_xml(database, true)
     }
 
     /// Imports an unprotected KDBX XML document.
@@ -1132,6 +1228,38 @@ impl KdbxXml {
         };
         parse_database(data, &inner, &[], 0, true, None, limits)
     }
+}
+
+fn export_xml(database: &KeePassDatabase, allow_plaintext: bool) -> Result<Vec<u8>, KdbxError> {
+    if !database.public_custom_data.items().is_empty()
+        || !database.typed_public_custom_data.is_empty()
+    {
+        return Err(KdbxError::unsupported(
+            "plain XML cannot represent public outer-header custom data",
+        ));
+    }
+    if (has_protected_values(database) && !allow_plaintext)
+        || (allow_plaintext && has_protected_binaries(database))
+    {
+        return Err(KdbxError::unsupported(
+            "plain XML cannot represent protected values or binaries",
+        ));
+    }
+    let mut stream = InnerCipher::new(2, &[0; 64])?;
+    write_database_with_plaintext_mode(
+        database,
+        &mut stream,
+        BinaryStorage::LegacyXml,
+        allow_plaintext,
+    )
+}
+
+fn has_protected_binaries(database: &KeePassDatabase) -> bool {
+    database
+        .binary_pool
+        .records()
+        .iter()
+        .any(|record| record.protected)
 }
 
 fn has_protected_values(database: &KeePassDatabase) -> bool {
@@ -1164,7 +1292,16 @@ pub(crate) fn write_database(
     stream: &mut InnerCipher,
     storage: BinaryStorage,
 ) -> Result<Vec<u8>, KdbxError> {
-    write_database_inner(database, stream, storage, None)
+    write_database_inner(database, stream, storage, None, false)
+}
+
+fn write_database_with_plaintext_mode(
+    database: &KeePassDatabase,
+    stream: &mut InnerCipher,
+    storage: BinaryStorage,
+    allow_plaintext: bool,
+) -> Result<Vec<u8>, KdbxError> {
+    write_database_inner(database, stream, storage, None, allow_plaintext)
 }
 
 pub(crate) fn write_database_with_header_hash(
@@ -1173,7 +1310,7 @@ pub(crate) fn write_database_with_header_hash(
     storage: BinaryStorage,
     header_hash: &[u8; 32],
 ) -> Result<Vec<u8>, KdbxError> {
-    write_database_inner(database, stream, storage, Some(header_hash))
+    write_database_inner(database, stream, storage, Some(header_hash), false)
 }
 
 fn write_database_inner(
@@ -1181,10 +1318,17 @@ fn write_database_inner(
     stream: &mut InnerCipher,
     storage: BinaryStorage,
     header_hash: Option<&[u8; 32]>,
+    allow_plaintext: bool,
 ) -> Result<Vec<u8>, KdbxError> {
     if !database.can_save_losslessly {
         return Err(KdbxError::unsupported(
             "document cannot be saved losslessly",
+        ));
+    }
+    if !crate::history_limits_valid(&database.meta) {
+        return Err(KdbxError::new(
+            crate::KdbxFailureKind::InvalidArgument,
+            "history limit is outside the KeePass range",
         ));
     }
     if !legacy_binary_state_is_consistent(database) {
@@ -1208,7 +1352,14 @@ fn write_database_inner(
             "timestamps on group or entry custom data are unsupported",
         ));
     }
-    let mut xml = String::from("<?xml version=\"1.0\" encoding=\"utf-8\"?><KeePassFile><Meta>");
+    if !tree_tags_are_xml_compatible(&database.root) {
+        return Err(KdbxError::unsupported(
+            "KDBX XML tags must be nonempty and cannot contain semicolons",
+        ));
+    }
+    let mut xml = Zeroizing::new(String::from(
+        "<?xml version=\"1.0\" encoding=\"utf-8\"?><KeePassFile><Meta>",
+    ));
     let generator = if database.meta.generator.is_empty() {
         "Neotales KeePass Rust"
     } else {
@@ -1338,7 +1489,7 @@ fn write_database_inner(
         write_legacy_binaries(&mut xml, database, stream)?;
     }
     xml.push_str("</Meta><Root>");
-    write_group(&mut xml, &database.root, &mut *stream)?;
+    write_group(&mut xml, &database.root, &mut *stream, allow_plaintext)?;
     if !database.deleted_objects.is_empty() {
         xml.push_str("<DeletedObjects>");
         for deleted in &database.deleted_objects {
@@ -1353,7 +1504,18 @@ fn write_database_inner(
         xml.push_str("</DeletedObjects>");
     }
     xml.push_str("</Root></KeePassFile>");
-    Ok(xml.into_bytes())
+    // Both storages embed this buffer as an XML 1.0 document — KDBX 3 as the
+    // decrypted payload, KDBX 4 as the inner payload behind the inner header —
+    // so a character XML 1.0 forbids must fail the save for either one before
+    // any bytes reach the caller. The assembled document is what is validated:
+    // protected values and binaries are already base64 here and pass by
+    // construction, so only unprotected text can trigger this error.
+    if !xml.chars().all(xml_1_0_character) {
+        return Err(KdbxError::malformed(
+            "XML export contains a character forbidden by XML 1.0",
+        ));
+    }
+    Ok(std::mem::take(&mut *xml).into_bytes())
 }
 
 fn write_memory_protection(xml: &mut String, meta: &KeePassMeta) {
@@ -1369,7 +1531,7 @@ fn write_memory_protection(xml: &mut String, meta: &KeePassMeta) {
     for (name, enabled) in [
         ("ProtectPassword", meta.protect_password),
         ("ProtectTitle", meta.protect_title),
-        ("ProtectUsername", meta.protect_username),
+        ("ProtectUserName", meta.protect_username),
         ("ProtectURL", meta.protect_url),
         ("ProtectNotes", meta.protect_notes),
     ] {
@@ -1421,6 +1583,21 @@ fn tree_custom_data_is_xml_compatible(group: &Group) -> bool {
             .groups
             .iter()
             .all(|child| tree_custom_data_is_xml_compatible(child))
+}
+
+fn tree_tags_are_xml_compatible(group: &Group) -> bool {
+    fn tags_are_compatible(tags: &[String]) -> bool {
+        tags.iter().all(|tag| !tag.is_empty() && !tag.contains(';'))
+    }
+    fn entry_is_compatible(entry: &Entry) -> bool {
+        tags_are_compatible(&entry.tags) && entry.history.iter().all(entry_is_compatible)
+    }
+    tags_are_compatible(&group.tags)
+        && group.entries.iter().all(entry_is_compatible)
+        && group
+            .groups
+            .iter()
+            .all(|child| tree_tags_are_xml_compatible(child))
 }
 
 fn attachment_references_valid(group: &Group, binary_count: usize) -> bool {
@@ -1505,7 +1682,12 @@ fn write_legacy_binaries(
     Ok(())
 }
 
-fn write_group(xml: &mut String, group: &Group, stream: &mut InnerCipher) -> Result<(), KdbxError> {
+fn write_group(
+    xml: &mut String,
+    group: &Group,
+    stream: &mut InnerCipher,
+    allow_plaintext: bool,
+) -> Result<(), KdbxError> {
     xml.push_str("<Group>");
     write_text(xml, "UUID", &group.id.to_base64());
     write_text(xml, "Name", &group.name);
@@ -1546,19 +1728,23 @@ fn write_group(xml: &mut String, group: &Group, stream: &mut InnerCipher) -> Res
     }
     write_custom_data(xml, &group.custom_data, false);
     for entry in &group.entries {
-        write_entry(xml, entry, stream)?;
+        write_entry(xml, entry, stream, allow_plaintext)?;
     }
     for child in &group.groups {
-        write_group(xml, child, stream)?;
+        write_group(xml, child, stream, allow_plaintext)?;
     }
     xml.push_str("</Group>");
     Ok(())
 }
-fn write_entry(xml: &mut String, entry: &Entry, stream: &mut InnerCipher) -> Result<(), KdbxError> {
+fn write_entry(
+    xml: &mut String,
+    entry: &Entry,
+    stream: &mut InnerCipher,
+    allow_plaintext: bool,
+) -> Result<(), KdbxError> {
     xml.push_str("<Entry>");
     write_text(xml, "UUID", &entry.id.to_base64());
-    write_text(xml, "Name", &entry.title);
-    write_text(xml, "OverrideURL", &entry.url);
+    write_text(xml, "OverrideURL", &entry.override_url);
     write_text(xml, "IconID", &entry.icon_id.to_string());
     if !entry.custom_icon_id.is_zero() {
         write_text(xml, "CustomIconUUID", &entry.custom_icon_id.to_base64());
@@ -1574,43 +1760,62 @@ fn write_entry(xml: &mut String, entry: &Entry, stream: &mut InnerCipher) -> Res
         &entry.previous_parent_group_id.to_base64(),
     );
     write_times(xml, &entry.times);
-    if !entry.username.is_empty() && entry.field("UserName").is_none() {
-        write_field_xml(
-            xml,
-            "UserName",
-            entry.username.as_bytes(),
-            false,
-            false,
-            stream,
-        )?;
+    if !entry.tags.is_empty() {
+        write_text(xml, "Tags", &entry.tags.join(";"));
     }
-    if !entry.url.is_empty() && entry.field("URL").is_none() {
-        write_field_xml(xml, "URL", entry.url.as_bytes(), false, false, stream)?;
-    }
-    if !entry.password.is_empty() && entry.field("Password").is_none() {
-        entry.password.with_revealed_bytes(|password| {
-            write_field_xml(xml, "Password", password, true, false, stream)
-        })??;
-    }
-    for field in &entry.fields {
-        xml.push_str("<String>");
-        write_text(xml, "Key", &field.key);
-        if field.protected {
-            let encoded = field.value.with_revealed_bytes(|bytes| {
-                stream.transform(bytes);
-                STANDARD.encode(bytes)
-            })?;
-            write!(
-                xml,
-                "<Value Protected=\"True\" ProtectInMemory=\"{}\">{}</Value>",
-                field.protect_in_memory, encoded
-            )
-            .expect("writing to String cannot fail");
+    write_standard_field(
+        xml,
+        entry,
+        "Title",
+        entry.title.as_bytes(),
+        stream,
+        allow_plaintext,
+    )?;
+    write_standard_field(
+        xml,
+        entry,
+        "UserName",
+        entry.username.as_bytes(),
+        stream,
+        allow_plaintext,
+    )?;
+    write_standard_field(
+        xml,
+        entry,
+        "URL",
+        entry.url.as_bytes(),
+        stream,
+        allow_plaintext,
+    )?;
+    if let Some(field) = entry.field("Password") {
+        write_string_field(xml, field, stream, allow_plaintext)?;
+    } else if !entry.password.is_empty() {
+        if allow_plaintext {
+            entry.password.with_revealed_text(|password| {
+                write_field_xml(xml, "Password", password.as_bytes(), false, false, stream)
+            })??;
         } else {
-            let text = field.value.reveal_text()?.as_str().to_owned();
-            write!(xml, "<Value>{}</Value>", escape(&text)).expect("writing to String cannot fail");
+            entry.password.with_revealed_bytes(|password| {
+                write_field_xml(xml, "Password", password, true, false, stream)
+            })??;
         }
-        xml.push_str("</String>");
+    }
+    write_standard_field(
+        xml,
+        entry,
+        "Notes",
+        entry.notes.as_bytes(),
+        stream,
+        allow_plaintext,
+    )?;
+    for field in &entry.fields {
+        if matches!(
+            field.key.as_str(),
+            "Title" | "UserName" | "URL" | "Password" | "Notes"
+        ) {
+            continue;
+        }
+        write_string_field(xml, field, stream, allow_plaintext)?;
     }
     for attachment in &entry.attachments {
         write!(
@@ -1655,11 +1860,61 @@ fn write_entry(xml: &mut String, entry: &Entry, stream: &mut InnerCipher) -> Res
     if !entry.history.is_empty() {
         xml.push_str("<History>");
         for snapshot in &entry.history {
-            write_entry(xml, snapshot, stream)?;
+            write_entry(xml, snapshot, stream, allow_plaintext)?;
         }
         xml.push_str("</History>");
     }
     xml.push_str("</Entry>");
+    Ok(())
+}
+
+fn write_standard_field(
+    xml: &mut String,
+    entry: &Entry,
+    key: &str,
+    fallback: &[u8],
+    stream: &mut InnerCipher,
+    allow_plaintext: bool,
+) -> Result<(), KdbxError> {
+    if let Some(field) = entry.field(key) {
+        write_string_field(xml, field, stream, allow_plaintext)
+    } else if key == "Title" || !fallback.is_empty() {
+        write_field_xml(xml, key, fallback, false, false, stream)
+    } else {
+        Ok(())
+    }
+}
+
+fn write_string_field(
+    xml: &mut String,
+    field: &Field,
+    stream: &mut InnerCipher,
+    allow_plaintext: bool,
+) -> Result<(), KdbxError> {
+    xml.push_str("<String>");
+    write_text(xml, "Key", &field.key);
+    if field.protected && !allow_plaintext {
+        let encoded = field.value.with_revealed_bytes(|bytes| {
+            stream.transform(bytes);
+            STANDARD.encode(bytes)
+        })?;
+        write!(
+            xml,
+            "<Value Protected=\"True\" ProtectInMemory=\"{}\">{}</Value>",
+            field.protect_in_memory, encoded
+        )
+        .expect("writing to String cannot fail");
+    } else {
+        let text = field.value.reveal_text()?;
+        if field.protect_in_memory {
+            xml.push_str("<Value ProtectInMemory=\"True\">");
+        } else {
+            xml.push_str("<Value>");
+        }
+        write_escaped(xml, text.as_str());
+        xml.push_str("</Value>");
+    }
+    xml.push_str("</String>");
     Ok(())
 }
 fn write_field_xml(
@@ -1686,7 +1941,9 @@ fn write_field_xml(
     } else {
         let text = std::str::from_utf8(value)
             .map_err(|_| KdbxError::malformed("unprotected KDBX field is not UTF-8"))?;
-        write!(xml, "<Value>{}</Value>", escape(text)).expect("writing to String cannot fail");
+        xml.push_str("<Value>");
+        write_escaped(xml, text);
+        xml.push_str("</Value>");
     }
     xml.push_str("</String>");
     Ok(())
@@ -1743,11 +2000,36 @@ fn write_times(xml: &mut String, times: &KeePassTimes) {
 fn write_text(xml: &mut String, name: &str, value: &str) {
     write!(xml, "<{name}>{}</{name}>", escape(value)).expect("writing to String cannot fail");
 }
+
+/// Writes `value` with the five predefined XML entities and carriage returns
+/// (`&#13;`, which XML 1.0 input normalization would otherwise fold to a line
+/// feed) escaped.
+fn write_escaped(xml: &mut String, value: &str) {
+    for character in value.chars() {
+        xml.push_str(match character {
+            '&' => "&amp;",
+            '<' => "&lt;",
+            '>' => "&gt;",
+            '"' => "&quot;",
+            '\'' => "&apos;",
+            '\r' => "&#13;",
+            _ => {
+                xml.push(character);
+                continue;
+            }
+        });
+    }
+}
+
+/// Returns `value` with exactly the escaping [`write_escaped`] applies, so the
+/// in-place and owned-string writers cannot drift apart.
 fn escape(value: &str) -> String {
-    value
-        .replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
-        .replace('\'', "&apos;")
+    let mut escaped = String::with_capacity(value.len());
+    write_escaped(&mut escaped, value);
+    escaped
+}
+
+fn xml_1_0_character(character: char) -> bool {
+    matches!(character, '\u{9}' | '\u{a}' | '\u{d}')
+        || matches!(character, '\u{20}'..='\u{d7ff}' | '\u{e000}'..='\u{fffd}' | '\u{10000}'..='\u{10ffff}')
 }

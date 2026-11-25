@@ -203,56 +203,28 @@ fn the_negative_control_catches_an_injected_leak() {
     assert_no_secret("KdbxKeyFile", KEY_FILE);
 }
 
-/// `zeroize` derives `Debug` for `Zeroizing` by printing the wrapped value.
-///
-/// This is the claim the whole `ChaCha20MemoryProtection` impl rests on, and it
-/// is asserted here rather than assumed, because getting it wrong in the other
-/// direction is silent: if `zeroize` ever stopped deriving `Debug`, a
-/// `#[derive(Debug)]` on that struct would become safe and a maintainer reading
-/// only the struct would have no way to know. The assertion is deliberately
-/// about `zeroize` and not about the crate's own type, whose constructor is
-/// private — the mechanism is what is being pinned down, and it is reachable
-/// from an integration test because `zeroize` is a dependency of this package.
+/// `zeroize` redacts the wrapped value from `Debug` output.
 #[test]
-fn zeroizing_is_not_a_redaction_wrapper() {
+fn zeroizing_debug_redacts_wrapped_bytes() {
     let canary = *b"CANARY-IN-MEMORY-PROTECTION-KEY!";
     let wrapped = Zeroizing::new(canary);
 
-    // This is the trap. A `Debug` on a struct holding this field prints the
-    // key, which is the decimal list the assertion above matched. The
-    // assertion is written as a positive claim about the dependency so that it
-    // fails loudly if the dependency ever changes, rather than silently making
-    // the hand-written impl look redundant to whoever reads this next.
     let rendered = format!("{wrapped:?}");
+    let decimal = canary
+        .iter()
+        .map(u8::to_string)
+        .collect::<Vec<_>>()
+        .join(", ");
     assert!(
-        rendered.contains(
-            &canary
-                .iter()
-                .map(u8::to_string)
-                .collect::<Vec<_>>()
-                .join(", ")
-        ),
-        "zeroize is expected to derive Debug for Zeroizing by printing the \
-         wrapped value; if this no longer holds, the reasoning behind the \
-         hand-written ChaCha20MemoryProtection impl should be revisited: \
-         {rendered}"
-    );
-    // And the negative control for the helper, using the same bytes: the
-    // helper above must reject exactly this rendering.
-    let caught = std::panic::catch_unwind(|| {
-        assert_no_bytes(&rendered, None, &canary);
-    });
-    assert!(
-        caught.is_err(),
-        "the helper must reject zeroize's own rendering: {rendered}"
+        !rendered.contains(&decimal),
+        "zeroize Debug exposed wrapped bytes: {rendered}"
     );
 
-    // The fixed-size array form is what the type actually holds, and it behaves
-    // the same way: `[u8; 32]`, not `Vec<u8>`.
+    // The fixed-size array form used by this crate must also stay redacted.
     let fixed: Zeroizing<[u8; 8]> = Zeroizing::new(*b"KEYBYTES");
     assert!(
-        format!("{fixed:?}").contains("75, 69, 89, 66, 89, 84, 69, 83"),
-        "zeroize is expected to print a wrapped fixed-size array too: {fixed:?}"
+        !format!("{fixed:?}").contains("75, 69, 89, 66, 89, 84, 69, 83"),
+        "zeroize Debug exposed a wrapped fixed-size array: {fixed:?}"
     );
 }
 

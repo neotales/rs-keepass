@@ -62,8 +62,8 @@ impl PinnedBytes {
     /// Copies `plaintext` into a platform-owned buffer and applies `policy`.
     ///
     /// The owned input is zeroized after it is copied, or when this function
-    /// returns an error. An empty input is not locked: both `mlock` and
-    /// `mlock` rejects a zero length.
+    /// returns an error. An empty input is not locked because `mlock` rejects
+    /// a zero length.
     ///
     /// # Errors
     ///

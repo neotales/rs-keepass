@@ -37,7 +37,7 @@ pub struct WindowsDpapiProvider {
 impl WindowsDpapiProvider {
     /// Creates a provider without optional entropy.
     #[must_use]
-    pub fn new(scope: DpapiScope) -> Self {
+    pub const fn new(scope: DpapiScope) -> Self {
         Self {
             scope,
             entropy: None,
@@ -121,7 +121,7 @@ impl MemoryProtectionProvider for WindowsDpapiProvider {
         {
             return Err(MemoryProtectionError::UnprotectFailed);
         }
-        let plaintext = Zeroizing::new(
+        let mut plaintext = Zeroizing::new(
             windows_dpapi::decrypt_data(protected, native_scope(self.scope), self.entropy())
                 .map_err(|_| MemoryProtectionError::UnprotectFailed)?,
         );
@@ -129,9 +129,9 @@ impl MemoryProtectionProvider for WindowsDpapiProvider {
             return Err(MemoryProtectionError::InvalidPlaintextLength);
         }
         // The dependency returns an owned Vec after freeing the native output.
-        // Keep that temporary zeroizing while making the ownership transfer to
-        // the core crate explicit.
-        Ok(SecretBytes::from_vec(plaintext.to_vec()))
+        // Move the inner buffer into `SecretBytes` without leaving an extra
+        // plaintext copy on the heap.
+        Ok(SecretBytes::from_vec(std::mem::take(&mut *plaintext)))
     }
 
     #[cfg(not(windows))]

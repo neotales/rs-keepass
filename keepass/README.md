@@ -16,7 +16,8 @@ cargo add neotales-keepass
 
 ## What you can do 🔐
 
-**Round-trip a vault in memory.** `save_default` writes KDBX 4.1 with Argon2id and AES-CBC;
+**Round-trip a vault in memory.** `save_default` writes KDBX 4.1 with AES-KDF and AES-CBC
+(use `KdbxWriteOptions::recommended()` with `save` for Argon2id and GZip);
 `open` reads KDBX 3.0 through 4.1 and checks the header, HMAC and block checksums before decrypting.
 
 ```rust
@@ -170,8 +171,9 @@ assert!(!format!("{entry:?}").contains("ghp_example_not_a_real_token"));
 `KeePassDatabase::can_save_losslessly` says whether a save keeps the document intact. Use
 `KdbxFile::save` when you need to choose the KDF, the outer cipher, compression or block size.
 
-**Choose the writer settings explicitly.** `KdbxWriteOptions` starts from `Default`; `save` takes
-caller-owned credentials and read limits as well as the options.
+**Choose the writer settings explicitly.** `KdbxWriteOptions` starts from `Default` (or
+`KdbxWriteOptions::recommended()` for Argon2id, GZip and AES-CBC); `save` takes caller-owned
+credentials and read limits as well as the options.
 
 ```rust
 use std::io::Cursor;

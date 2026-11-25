@@ -119,7 +119,7 @@ fn argon2_vaults_above_ten_passes_open_with_defaults() {
             )
             .unwrap_err();
             assert_limit(&save_error, expected);
-            assert_eq!(output, Vec::<u8>::new());
+            assert_eq!(output, [] as [u8; 0]);
         }
     }
 }

@@ -3,6 +3,7 @@ use std::fmt;
 use thiserror::Error;
 use zeroize::Zeroizing;
 
+use crate::file::KdbxWriteOptions;
 use crate::primitives::{KdbxColor, KdbxTimestamp, KdbxUuid};
 
 /// Errors returned by an in-memory protection provider.
@@ -897,7 +898,8 @@ pub struct Group {
     pub groups: Vec<Group>,
     /// Ordered child entries.
     pub entries: Vec<Entry>,
-    /// Ordered tags.
+    /// Ordered tags. XML-backed KDBX stores tags as a semicolon-delimited
+    /// string, so each tag must be nonempty and must not contain `;`.
     pub tags: Vec<String>,
 }
 
@@ -949,17 +951,26 @@ impl Group {
 pub struct Entry {
     /// Stable entry UUID.
     pub id: KdbxUuid,
-    /// Entry title/path segment. This is ordinary owned model text.
+    /// Entry title/path segment, projected from the standard `Title` field.
+    /// An explicitly present `Title` field takes precedence on save. This
+    /// ordinary string is not zeroized on drop.
     pub title: String,
-    /// Entry username. This is ordinary owned model text and is not zeroized
-    /// on drop; applications that classify usernames as secrets need a
-    /// caller-owned storage policy.
+    /// Entry username, projected from the standard `UserName` field. An
+    /// explicitly present `UserName` field takes precedence on save. This
+    /// ordinary string is not zeroized on drop.
     pub username: String,
-    /// Entry password.
+    /// Entry password. An explicitly present standard `Password` field takes
+    /// precedence on save.
     pub password: ProtectedValue,
-    /// Entry URL. This is ordinary owned model text.
+    /// Entry URL, projected from the standard `URL` field. An explicitly
+    /// present `URL` field takes precedence on save.
     pub url: String,
-    /// Notes. This is ordinary owned model text and is not zeroized on drop.
+    /// KeePass `OverrideURL` expression, distinct from the standard `URL`
+    /// field.
+    pub override_url: String,
+    /// Notes, projected from the standard `Notes` field. An explicitly present
+    /// `Notes` field takes precedence on save. This ordinary string is not
+    /// zeroized on drop.
     pub notes: String,
     /// Standard icon identifier.
     pub icon_id: u32,
@@ -973,7 +984,8 @@ pub struct Entry {
     pub quality_check: Option<bool>,
     /// Previous parent group UUID.
     pub previous_parent_group_id: KdbxUuid,
-    /// Tags.
+    /// Tags. XML-backed KDBX stores tags as a semicolon-delimited string, so
+    /// each tag must be nonempty and must not contain `;`.
     pub tags: Vec<String>,
     /// Timestamps.
     pub times: KeePassTimes,
@@ -1005,8 +1017,9 @@ impl Entry {
             username: String::new(),
             password: ProtectedValue::from_text(String::new()),
             url: String::new(),
+            override_url: String::new(),
             notes: String::new(),
-            icon_id: 48,
+            icon_id: 0,
             custom_icon_id: KdbxUuid::ZERO,
             foreground_color: KdbxColor::empty(),
             background_color: KdbxColor::empty(),
@@ -1085,10 +1098,10 @@ pub struct KeePassMeta {
     pub protect_notes: bool,
     /// Database times.
     pub times: KeePassTimes,
-    /// Maintenance history limit.
-    pub history_max_items: Option<u64>,
-    /// History max size.
-    pub history_max_size: Option<u64>,
+    /// Maximum history items, with `-1` meaning unlimited; accepted range is `-1..=i32::MAX`.
+    pub history_max_items: Option<i64>,
+    /// Maximum history size in bytes, with `-1` meaning unlimited; accepted range is `-1..=i64::MAX`.
+    pub history_max_size: Option<i64>,
     /// Whether memory protection is enabled.
     pub memory_protection: bool,
     /// Whether the recycle bin is enabled.
@@ -1111,6 +1124,13 @@ pub struct KeePassMeta {
     pub legacy_binaries: Vec<Vec<u8>>,
     /// Custom icons.
     pub custom_icons: Vec<CustomIcon>,
+}
+
+/// Checks the KeePass metadata history-limit ranges.
+pub fn history_limits_valid(meta: &KeePassMeta) -> bool {
+    meta.history_max_items
+        .is_none_or(|limit| (-1..=i64::from(i32::MAX)).contains(&limit))
+        && meta.history_max_size.is_none_or(|limit| limit >= -1)
 }
 
 /// A custom icon in database metadata.
@@ -1175,6 +1195,8 @@ pub struct KeePassDatabase {
     pub typed_public_custom_data: VariantDictionary,
     /// Whether the loaded document can be saved without silent data loss.
     pub can_save_losslessly: bool,
+    /// Writer options captured when loading a KDBX 4 container, if any.
+    pub write_options: Option<KdbxWriteOptions>,
 }
 
 impl Default for KeePassDatabase {
@@ -1187,6 +1209,7 @@ impl Default for KeePassDatabase {
             public_custom_data: CustomData::default(),
             typed_public_custom_data: VariantDictionary::default(),
             can_save_losslessly: true,
+            write_options: None,
         }
     }
 }
@@ -1469,14 +1492,12 @@ mod debug_surface {
         assert_ne!(protected, PLAINTEXT, "the protector transforms");
     }
 
-    /// `zeroize`'s `Debug` for `Zeroizing` prints the wrapped value, which is
-    /// why the impl above cannot be a derive.
+    /// `zeroize`'s `Debug` for `Zeroizing` must not print the wrapped value.
     ///
-    /// Written as a positive claim about the dependency so that it fails loudly
-    /// if `zeroize` ever changes, rather than silently making the hand-written
-    /// impl look redundant to whoever reads this next.
+    /// Written as a positive security assertion so a dependency behavior change
+    /// cannot silently expose protected key material through `Debug`.
     #[test]
-    fn zeroizing_derives_debug_by_printing_the_wrapped_value() {
+    fn zeroizing_debug_does_not_print_the_wrapped_value() {
         let canary = *b"CANARY-KEY-32-BYTES-LONG-EXACT!!";
         let rendered = format!("{:?}", Zeroizing::new(canary));
         let decimal = canary
@@ -1485,11 +1506,8 @@ mod debug_surface {
             .collect::<Vec<_>>()
             .join(", ");
         assert!(
-            rendered.contains(&decimal),
-            "zeroize is expected to derive Debug for Zeroizing by printing the \
-             wrapped value; if this no longer holds, the reasoning behind the \
-             hand-written ChaCha20MemoryProtection impl should be revisited: \
-             {rendered}"
+            !rendered.contains(&decimal),
+            "zeroize Debug exposed wrapped key material: {rendered}"
         );
     }
 }
