@@ -910,6 +910,28 @@ impl KdbxFile {
         )
     }
 
+    /// Saves a database as KDBX 4.1 with [`KdbxWriteOptions::recommended`]
+    /// (Argon2id, GZip compression, and AES-256).
+    ///
+    /// # Errors
+    ///
+    /// Returns the same errors as [`Self::save`], plus invalid or empty
+    /// password input.
+    pub fn save_recommended(
+        database: &KeePassDatabase,
+        destination: impl Write,
+        password: impl AsRef<[u8]>,
+    ) -> Result<(), KdbxError> {
+        let mut credentials = KdbxCredentials::password(password)?;
+        Self::save(
+            database,
+            destination,
+            &mut credentials,
+            KdbxWriteOptions::recommended(),
+            &KdbxReadLimits::default(),
+        )
+    }
+
     /// Saves a database as KDBX 4.1 with caller-supplied credentials and the
     /// standard writer defaults.
     ///

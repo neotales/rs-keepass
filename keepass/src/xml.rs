@@ -28,6 +28,17 @@ struct XmlNode {
     children: Vec<XmlNode>,
 }
 
+impl Drop for XmlNode {
+    fn drop(&mut self) {
+        self.name.zeroize();
+        self.text.zeroize();
+        for (mut key, mut value) in std::mem::take(&mut self.attrs) {
+            key.zeroize();
+            value.zeroize();
+        }
+    }
+}
+
 fn parse_tree(data: &[u8], limits: &KdbxReadLimits) -> Result<XmlNode, KdbxError> {
     if data.len() as u64 > limits.max_xml_chars {
         return Err(KdbxError::resource_limit(
@@ -39,7 +50,7 @@ fn parse_tree(data: &[u8], limits: &KdbxReadLimits) -> Result<XmlNode, KdbxError
     reader.config_mut().enable_all_checks(true);
     let mut stack: Vec<XmlNode> = Vec::new();
     let mut root = None;
-    let mut buffer = Vec::new();
+    let mut buffer = Zeroizing::new(Vec::new());
     loop {
         match reader
             .read_event_into(&mut buffer)
@@ -126,7 +137,7 @@ fn parse_tree(data: &[u8], limits: &KdbxReadLimits) -> Result<XmlNode, KdbxError
                 // reader already rejected non-UTF-8 input when it built the
                 // event, which is what `decode()` used to re-check here.
                 let decoded = reference.as_ref();
-                let resolved = if let Some(character) = reference
+                let mut resolved = if let Some(character) = reference
                     .resolve_char_ref()
                     .map_err(|_| KdbxError::malformed("invalid KDBX XML character entity"))?
                 {
@@ -140,7 +151,9 @@ fn parse_tree(data: &[u8], limits: &KdbxReadLimits) -> Result<XmlNode, KdbxError
                 };
                 if let Some(parent) = stack.last_mut() {
                     parent.text.push_str(&resolved);
+                    resolved.zeroize();
                 } else {
+                    resolved.zeroize();
                     return Err(KdbxError::malformed(
                         "entity reference outside KDBX XML document element",
                     ));
@@ -1077,19 +1090,21 @@ fn parse_field(node: &XmlNode, stream: &mut InnerCipher) -> Result<Field, KdbxEr
         child(node, "Value").ok_or_else(|| KdbxError::malformed("String is missing Value"))?;
     let protected = xml_bool(value, "Protected")?;
     let protect_in_memory = xml_bool(value, "ProtectInMemory")?;
-    let bytes = if protected {
-        let mut bytes = STANDARD
-            .decode(&value.text)
-            .map_err(|_| KdbxError::malformed("invalid protected field Base64"))?;
+    let mut bytes = Zeroizing::new(if protected {
+        let mut bytes = Zeroizing::new(
+            STANDARD
+                .decode(&value.text)
+                .map_err(|_| KdbxError::malformed("invalid protected field Base64"))?,
+        );
         stream.transform(&mut bytes);
-        bytes
+        std::mem::take(&mut *bytes)
     } else {
         value.text.as_bytes().to_vec()
-    };
+    });
     let value = if protected {
-        ProtectedValue::from_bytes_protected(bytes)?
+        ProtectedValue::from_bytes_protected(std::mem::take(&mut *bytes))?
     } else {
-        ProtectedValue::from_bytes_unprotected(bytes)
+        ProtectedValue::from_bytes_unprotected(std::mem::take(&mut *bytes))
     };
     Ok(Field {
         key,

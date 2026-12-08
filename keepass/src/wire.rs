@@ -107,10 +107,21 @@ pub(crate) fn parse_header(
         let length = if length_width == 2 {
             u16::from_le_bytes(data[offset..offset + 2].try_into().expect("checked")) as usize
         } else {
-            i32::from_le_bytes(data[offset..offset + 4].try_into().expect("checked")) as usize
+            let raw_length =
+                i32::from_le_bytes(data[offset..offset + 4].try_into().expect("checked"));
+            if raw_length < 0 {
+                return Err(KdbxError::resource_limit(
+                    "KDBX outer header field exceeds the configured limit",
+                ));
+            }
+            raw_length as usize
         };
         offset += length_width;
-        if length > limits.max_header_bytes || offset + length > data.len() {
+        if length > limits.max_header_bytes
+            || offset
+                .checked_add(length)
+                .is_none_or(|end| end > data.len())
+        {
             return Err(KdbxError::resource_limit(
                 "KDBX outer header field exceeds the configured limit",
             ));
@@ -141,10 +152,8 @@ pub(crate) fn parse_header(
         _ => return Err(KdbxError::unsupported("unsupported KDBX cipher")),
     };
     let compression = match fields.remove(&3).as_deref() {
-        Some(value) if value.len() == 4 && value[0] == 0 => Compression::None,
-        Some(value) if value.len() == 4 && value[0] == 1 && value[1..] == [0, 0, 0] => {
-            Compression::GZip
-        }
+        Some(value) if value == [0, 0, 0, 0] => Compression::None,
+        Some(value) if value == [1, 0, 0, 0] => Compression::GZip,
         _ => return Err(KdbxError::unsupported("unsupported KDBX compression")),
     };
     let master_seed = fields
@@ -903,5 +912,45 @@ mod tests {
         let mut within_limit = hashed_block(0, b"a");
         within_limit.extend_from_slice(&hashed_block(1, b""));
         assert_eq!(read_hashed_blocks(&within_limit, &limits).unwrap(), b"a");
+    }
+
+    #[test]
+    fn parse_header_rejects_unknown_compression_and_negative_lengths() {
+        let mut header = Vec::new();
+        header.extend_from_slice(&super::SIGNATURE_1.to_le_bytes());
+        header.extend_from_slice(&super::SIGNATURE_2.to_le_bytes());
+        header.extend_from_slice(&super::VERSION_41.to_le_bytes());
+        // Cipher (id=2)
+        header.push(2);
+        header.extend_from_slice(&16_i32.to_le_bytes());
+        header.extend_from_slice(&super::AES_CIPHER);
+        // Bogus compression (id=3) with low byte 0 (= 256)
+        header.push(3);
+        header.extend_from_slice(&4_i32.to_le_bytes());
+        header.extend_from_slice(&256_u32.to_le_bytes());
+        // Master seed (id=4)
+        header.push(4);
+        header.extend_from_slice(&32_i32.to_le_bytes());
+        header.extend_from_slice(&[1_u8; 32]);
+        // IV (id=7)
+        header.push(7);
+        header.extend_from_slice(&16_i32.to_le_bytes());
+        header.extend_from_slice(&[2_u8; 16]);
+        // End (id=0)
+        header.push(0);
+        header.extend_from_slice(&4_i32.to_le_bytes());
+        header.extend_from_slice(&[13, 10, 13, 10]);
+
+        let error = super::parse_header(&header, &KdbxReadLimits::default()).unwrap_err();
+        assert_eq!(error.kind, KdbxFailureKind::Unsupported);
+
+        let mut negative = Vec::new();
+        negative.extend_from_slice(&super::SIGNATURE_1.to_le_bytes());
+        negative.extend_from_slice(&super::SIGNATURE_2.to_le_bytes());
+        negative.extend_from_slice(&super::VERSION_41.to_le_bytes());
+        negative.push(2);
+        negative.extend_from_slice(&(-1_i32).to_le_bytes());
+        let error = super::parse_header(&negative, &KdbxReadLimits::default()).unwrap_err();
+        assert_eq!(error.kind, KdbxFailureKind::ResourceLimit);
     }
 }

@@ -1,7 +1,7 @@
 use std::fmt;
 
 use thiserror::Error;
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use crate::file::KdbxWriteOptions;
 use crate::primitives::{KdbxColor, KdbxTimestamp, KdbxUuid};
@@ -109,7 +109,9 @@ impl SecretBytes {
     pub fn as_slice(&self) -> &[u8] {
         &self.0
     }
-    pub(crate) fn as_mut_slice(&mut self) -> &mut [u8] {
+    /// Returns the plaintext bytes mutably for in-place edits and scrubbing.
+    #[must_use]
+    pub fn as_mut_slice(&mut self) -> &mut [u8] {
         self.0.as_mut_slice()
     }
     /// Returns the plaintext length.
@@ -123,6 +125,14 @@ impl SecretBytes {
         self.0.is_empty()
     }
 }
+
+impl Zeroize for SecretBytes {
+    fn zeroize(&mut self) {
+        self.0.zeroize();
+    }
+}
+
+impl ZeroizeOnDrop for SecretBytes {}
 
 impl fmt::Debug for SecretBytes {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -147,6 +157,11 @@ impl SecretString {
     pub fn as_str(&self) -> &str {
         &self.0
     }
+    /// Returns the plaintext text mutably for in-place edits and scrubbing.
+    #[must_use]
+    pub fn as_mut_str(&mut self) -> &mut str {
+        self.0.as_mut_str()
+    }
     /// Returns the plaintext character count in bytes.
     #[must_use]
     pub fn len(&self) -> usize {
@@ -158,6 +173,14 @@ impl SecretString {
         self.0.is_empty()
     }
 }
+
+impl Zeroize for SecretString {
+    fn zeroize(&mut self) {
+        self.0.zeroize();
+    }
+}
+
+impl ZeroizeOnDrop for SecretString {}
 
 impl fmt::Debug for SecretString {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -275,7 +298,7 @@ impl MemoryProtectionProvider for ChaCha20MemoryProtection {
         if value.len() != max_plaintext_len {
             return Err(MemoryProtectionError::InvalidPlaintextLength);
         }
-        Ok(SecretBytes::from_vec(value.to_vec()))
+        Ok(SecretBytes::from_vec(std::mem::take(&mut *value)))
     }
 }
 
@@ -363,6 +386,17 @@ impl ProtectedValue {
         Self {
             inner: ProtectedValueInner::Text(Zeroizing::new(value.into())),
         }
+    }
+
+    /// Creates a UTF-8 text value protected in memory with ChaCha20,
+    /// zeroizing the temporary plaintext input before returning.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if operating-system entropy or the cipher is unavailable.
+    pub fn from_text_protected(value: impl Into<String>) -> Result<Self, MemoryProtectionError> {
+        let mut plaintext = Zeroizing::new(value.into());
+        Self::from_bytes_protected(std::mem::take(&mut *plaintext).into_bytes())
     }
 
     /// Returns whether the value uses in-memory byte protection.
@@ -732,6 +766,13 @@ pub struct CustomDataItem {
     pub last_modification: Option<KdbxTimestamp>,
 }
 
+impl Drop for CustomDataItem {
+    fn drop(&mut self) {
+        self.key.zeroize();
+        self.value.zeroize();
+    }
+}
+
 /// KeePass timestamps associated with a group, entry, or history item.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct KeePassTimes {
@@ -764,6 +805,12 @@ pub struct AutoType {
     pub associations: Vec<AutoTypeAssociation>,
 }
 
+impl Drop for AutoType {
+    fn drop(&mut self) {
+        self.default_sequence.zeroize();
+    }
+}
+
 /// One ordered auto-type window and keystroke association.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct AutoTypeAssociation {
@@ -771,6 +818,13 @@ pub struct AutoTypeAssociation {
     pub window: String,
     /// Keystroke sequence.
     pub keystrokes: String,
+}
+
+impl Drop for AutoTypeAssociation {
+    fn drop(&mut self) {
+        self.window.zeroize();
+        self.keystrokes.zeroize();
+    }
 }
 
 /// A field in an entry or history snapshot.
@@ -801,14 +855,25 @@ impl Field {
     }
 }
 
+impl Drop for Field {
+    fn drop(&mut self) {
+        self.key.zeroize();
+    }
+}
+
 /// One binary-pool record.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct BinaryRecord {
-    /// Payload bytes owned by the document. Attachments may be sensitive, but
-    /// this model buffer is ordinary owned memory and is not zeroized on drop.
+    /// Payload bytes owned by the document; zeroized on drop.
     pub data: Vec<u8>,
     /// Whether this record is protected by the inner stream.
     pub protected: bool,
+}
+
+impl Drop for BinaryRecord {
+    fn drop(&mut self) {
+        self.data.zeroize();
+    }
 }
 
 /// Ordered KDBX 4 binary pool.
@@ -945,6 +1010,17 @@ impl Group {
     }
 }
 
+impl Drop for Group {
+    fn drop(&mut self) {
+        self.name.zeroize();
+        self.notes.zeroize();
+        self.default_auto_type_sequence.zeroize();
+        for tag in &mut self.tags {
+            tag.zeroize();
+        }
+    }
+}
+
 /// An entry in the KeePass tree.
 #[derive(Clone, Debug)]
 pub struct Entry {
@@ -1050,6 +1126,19 @@ impl Entry {
             *existing = field;
         } else {
             self.fields.push(field);
+        }
+    }
+}
+
+impl Drop for Entry {
+    fn drop(&mut self) {
+        self.title.zeroize();
+        self.username.zeroize();
+        self.url.zeroize();
+        self.override_url.zeroize();
+        self.notes.zeroize();
+        for tag in &mut self.tags {
+            tag.zeroize();
         }
     }
 }
@@ -1489,6 +1578,32 @@ mod debug_surface {
             PLAINTEXT
         );
         assert_ne!(protected, PLAINTEXT, "the protector transforms");
+    }
+
+    #[test]
+    fn secret_string_and_bytes_support_mutable_access_and_zeroize() {
+        use super::{ProtectedValue, SecretBytes, SecretString};
+        use zeroize::Zeroize;
+
+        let mut text = SecretString::from_string(String::from("mutable-secret"));
+        assert_eq!(text.as_str(), "mutable-secret");
+        text.as_mut_str().make_ascii_uppercase();
+        assert_eq!(text.as_str(), "MUTABLE-SECRET");
+        text.zeroize();
+        assert!(text.is_empty());
+
+        let mut bytes = SecretBytes::from_vec(b"secret-bytes".to_vec());
+        bytes.as_mut_slice()[0] = b'S';
+        assert_eq!(bytes.as_slice(), b"Secret-bytes");
+        bytes.zeroize();
+        assert!(bytes.is_empty());
+
+        let protected = ProtectedValue::from_text_protected("mem-protected-pw").unwrap();
+        assert!(protected.is_memory_protected());
+        assert_eq!(
+            protected.reveal_text().unwrap().as_str(),
+            "mem-protected-pw"
+        );
     }
 
     /// `zeroize`'s `Debug` for `Zeroizing` must not print the wrapped value.
