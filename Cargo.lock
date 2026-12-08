@@ -315,7 +315,7 @@ dependencies = [
 
 [[package]]
 name = "neotales-keepass"
-version = "0.0.0-alpha.5"
+version = "0.0.0-alpha.6"
 dependencies = [
  "aes",
  "argon2",
@@ -338,7 +338,7 @@ dependencies = [
 
 [[package]]
 name = "neotales-keepass-platform"
-version = "0.0.0-alpha.5"
+version = "0.0.0-alpha.6"
 dependencies = [
  "memmap2",
  "neotales-keepass",
