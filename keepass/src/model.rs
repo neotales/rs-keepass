@@ -96,6 +96,7 @@ impl MemoryPinningStatus {
 }
 
 /// Owned zeroizing bytes returned by a reveal operation.
+#[derive(Clone, Default)]
 pub struct SecretBytes(Zeroizing<Vec<u8>>);
 
 impl SecretBytes {
@@ -124,6 +125,16 @@ impl SecretBytes {
     pub fn is_empty(&self) -> bool {
         self.0.is_empty()
     }
+    /// Zeroizes and clears the owned byte buffer.
+    pub fn clear(&mut self) {
+        self.zeroize();
+    }
+}
+
+impl AsRef<[u8]> for SecretBytes {
+    fn as_ref(&self) -> &[u8] {
+        self.as_slice()
+    }
 }
 
 impl Zeroize for SecretBytes {
@@ -143,14 +154,39 @@ impl fmt::Debug for SecretBytes {
     }
 }
 
-/// Owned zeroizing UTF-8 text returned by a reveal operation.
+/// Owned, mutable, zeroizing UTF-8 text.
+#[derive(Clone, Default)]
 pub struct SecretString(Zeroizing<String>);
 
 impl SecretString {
+    /// Creates an empty zeroizing string.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+    /// Creates an empty zeroizing string with the specified byte capacity.
+    #[must_use]
+    pub fn with_capacity(capacity: usize) -> Self {
+        Self(Zeroizing::new(String::with_capacity(capacity)))
+    }
     /// Creates an owned zeroizing string.
     #[must_use]
     pub fn from_string(value: String) -> Self {
         Self(Zeroizing::new(value))
+    }
+    /// Validates UTF-8 bytes into an owned zeroizing string, wiping the input
+    /// buffer on error as well.
+    ///
+    /// # Errors
+    ///
+    /// Returns a malformed-input error if `bytes` is not valid UTF-8.
+    pub fn from_bytes(bytes: Vec<u8>) -> Result<Self, crate::KdbxError> {
+        let mut guard = Zeroizing::new(bytes);
+        let text = std::str::from_utf8(&guard)
+            .map_err(|_| crate::KdbxError::malformed("secret text is not valid UTF-8"))?;
+        let owned = Self::from_string(text.to_owned());
+        guard.zeroize();
+        Ok(owned)
     }
     /// Returns the plaintext text.
     #[must_use]
@@ -162,6 +198,19 @@ impl SecretString {
     pub fn as_mut_str(&mut self) -> &mut str {
         self.0.as_mut_str()
     }
+    /// Returns the plaintext UTF-8 bytes.
+    #[must_use]
+    pub fn as_bytes(&self) -> &[u8] {
+        self.0.as_bytes()
+    }
+    /// Appends one character to the owned buffer.
+    pub fn push(&mut self, character: char) {
+        self.0.push(character);
+    }
+    /// Appends a string slice to the owned buffer.
+    pub fn push_str(&mut self, value: &str) {
+        self.0.push_str(value);
+    }
     /// Returns the plaintext character count in bytes.
     #[must_use]
     pub fn len(&self) -> usize {
@@ -172,7 +221,46 @@ impl SecretString {
     pub fn is_empty(&self) -> bool {
         self.0.is_empty()
     }
+    /// Zeroizes and clears the owned string buffer.
+    pub fn clear(&mut self) {
+        self.zeroize();
+    }
 }
+
+impl std::ops::Deref for SecretString {
+    type Target = str;
+
+    fn deref(&self) -> &Self::Target {
+        self.as_str()
+    }
+}
+
+impl AsRef<str> for SecretString {
+    fn as_ref(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl AsRef<[u8]> for SecretString {
+    fn as_ref(&self) -> &[u8] {
+        self.as_bytes()
+    }
+}
+
+impl PartialEq for SecretString {
+    fn eq(&self, other: &Self) -> bool {
+        let left = self.as_bytes();
+        let right = other.as_bytes();
+        left.len() == right.len()
+            && left
+                .iter()
+                .zip(right)
+                .fold(0_u8, |diff, (a, b)| diff | (a ^ b))
+                == 0
+    }
+}
+
+impl Eq for SecretString {}
 
 impl Zeroize for SecretString {
     fn zeroize(&mut self) {
@@ -399,6 +487,28 @@ impl ProtectedValue {
         Self::from_bytes_protected(std::mem::take(&mut *plaintext).into_bytes())
     }
 
+    /// Creates an owned text value directly from a [`SecretString`],
+    /// transferring ownership without an intermediate unzeroized copy.
+    #[must_use]
+    pub fn from_secret_string(mut value: SecretString) -> Self {
+        Self {
+            inner: ProtectedValueInner::Text(Zeroizing::new(std::mem::take(&mut *value.0))),
+        }
+    }
+
+    /// Creates a memory-protected value from a [`SecretString`], wiping the
+    /// transferred buffer before returning.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if operating-system entropy or the cipher is unavailable.
+    pub fn from_secret_string_protected(
+        mut value: SecretString,
+    ) -> Result<Self, MemoryProtectionError> {
+        let plaintext = Zeroizing::new(std::mem::take(&mut *value.0).into_bytes());
+        Self::from_bytes_protected(plaintext.as_slice().to_vec())
+    }
+
     /// Returns whether the value uses in-memory byte protection.
     #[must_use]
     pub fn is_memory_protected(&self) -> bool {
@@ -568,6 +678,25 @@ impl Clone for ProtectedValue {
     }
 }
 
+impl Zeroize for ProtectedValue {
+    fn zeroize(&mut self) {
+        match &mut self.inner {
+            ProtectedValueInner::Text(value) => value.zeroize(),
+            ProtectedValueInner::Bytes {
+                data,
+                plaintext_len,
+                protector,
+            } => {
+                data.zeroize();
+                *plaintext_len = 0;
+                *protector = None;
+            }
+        }
+    }
+}
+
+impl ZeroizeOnDrop for ProtectedValue {}
+
 impl ProtectedValue {
     /// Compares revealed plaintext without exposing it through an infallible
     /// equality operator.
@@ -610,6 +739,26 @@ pub enum VariantValue {
     String(String),
     /// An opaque byte array.
     Bytes(Vec<u8>),
+}
+
+impl Zeroize for VariantValue {
+    fn zeroize(&mut self) {
+        match self {
+            Self::UInt32(v) => *v = 0,
+            Self::UInt64(v) => *v = 0,
+            Self::Bool(v) => *v = false,
+            Self::Int32(v) => *v = 0,
+            Self::Int64(v) => *v = 0,
+            Self::String(s) => s.zeroize(),
+            Self::Bytes(b) => b.zeroize(),
+        }
+    }
+}
+
+impl Drop for VariantValue {
+    fn drop(&mut self) {
+        self.zeroize();
+    }
 }
 
 impl From<u32> for VariantValue {
@@ -704,6 +853,15 @@ impl VariantDictionary {
     }
 }
 
+impl Zeroize for VariantDictionary {
+    fn zeroize(&mut self) {
+        for item in &mut self.0 {
+            item.zeroize();
+        }
+        self.0.clear();
+    }
+}
+
 /// One ordered public-header custom-data item.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct VariantDictionaryItem {
@@ -711,6 +869,19 @@ pub struct VariantDictionaryItem {
     pub key: String,
     /// Typed custom-data value.
     pub value: VariantValue,
+}
+
+impl Zeroize for VariantDictionaryItem {
+    fn zeroize(&mut self) {
+        self.key.zeroize();
+        self.value.zeroize();
+    }
+}
+
+impl Drop for VariantDictionaryItem {
+    fn drop(&mut self) {
+        self.zeroize();
+    }
 }
 
 /// Ordered custom metadata.
@@ -755,6 +926,15 @@ impl CustomData {
     }
 }
 
+impl Zeroize for CustomData {
+    fn zeroize(&mut self) {
+        for item in &mut self.0 {
+            item.zeroize();
+        }
+        self.0.clear();
+    }
+}
+
 /// One ordered custom-data item.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct CustomDataItem {
@@ -766,10 +946,17 @@ pub struct CustomDataItem {
     pub last_modification: Option<KdbxTimestamp>,
 }
 
-impl Drop for CustomDataItem {
-    fn drop(&mut self) {
+impl Zeroize for CustomDataItem {
+    fn zeroize(&mut self) {
         self.key.zeroize();
         self.value.zeroize();
+        self.last_modification = None;
+    }
+}
+
+impl Drop for CustomDataItem {
+    fn drop(&mut self) {
+        self.zeroize();
     }
 }
 
@@ -805,9 +992,21 @@ pub struct AutoType {
     pub associations: Vec<AutoTypeAssociation>,
 }
 
+impl Zeroize for AutoType {
+    fn zeroize(&mut self) {
+        self.enabled = None;
+        self.obfuscated = None;
+        self.default_sequence.zeroize();
+        for association in &mut self.associations {
+            association.zeroize();
+        }
+        self.associations.clear();
+    }
+}
+
 impl Drop for AutoType {
     fn drop(&mut self) {
-        self.default_sequence.zeroize();
+        self.zeroize();
     }
 }
 
@@ -820,10 +1019,16 @@ pub struct AutoTypeAssociation {
     pub keystrokes: String,
 }
 
-impl Drop for AutoTypeAssociation {
-    fn drop(&mut self) {
+impl Zeroize for AutoTypeAssociation {
+    fn zeroize(&mut self) {
         self.window.zeroize();
         self.keystrokes.zeroize();
+    }
+}
+
+impl Drop for AutoTypeAssociation {
+    fn drop(&mut self) {
+        self.zeroize();
     }
 }
 
@@ -855,9 +1060,18 @@ impl Field {
     }
 }
 
+impl Zeroize for Field {
+    fn zeroize(&mut self) {
+        self.key.zeroize();
+        self.value.zeroize();
+        self.protected = false;
+        self.protect_in_memory = false;
+    }
+}
+
 impl Drop for Field {
     fn drop(&mut self) {
-        self.key.zeroize();
+        self.zeroize();
     }
 }
 
@@ -870,9 +1084,16 @@ pub struct BinaryRecord {
     pub protected: bool,
 }
 
+impl Zeroize for BinaryRecord {
+    fn zeroize(&mut self) {
+        self.data.zeroize();
+        self.protected = false;
+    }
+}
+
 impl Drop for BinaryRecord {
     fn drop(&mut self) {
-        self.data.zeroize();
+        self.zeroize();
     }
 }
 
@@ -919,6 +1140,16 @@ impl BinaryPool {
     }
 }
 
+impl Zeroize for BinaryPool {
+    fn zeroize(&mut self) {
+        for record in &mut self.records {
+            record.zeroize();
+        }
+        self.records.clear();
+        self.len = 0;
+    }
+}
+
 /// An attachment reference into the binary pool.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Attachment {
@@ -926,6 +1157,19 @@ pub struct Attachment {
     pub name: String,
     /// Binary-pool reference.
     pub reference: usize,
+}
+
+impl Zeroize for Attachment {
+    fn zeroize(&mut self) {
+        self.name.zeroize();
+        self.reference = 0;
+    }
+}
+
+impl Drop for Attachment {
+    fn drop(&mut self) {
+        self.zeroize();
+    }
 }
 
 /// A group in the KeePass tree.
@@ -1007,6 +1251,28 @@ impl Group {
     pub fn add_entry(&mut self, entry: Entry) -> &mut Entry {
         self.entries.push(entry);
         self.entries.last_mut().expect("entry was just pushed")
+    }
+}
+
+impl Zeroize for Group {
+    fn zeroize(&mut self) {
+        self.id = KdbxUuid::ZERO;
+        self.name.zeroize();
+        self.notes.zeroize();
+        self.default_auto_type_sequence.zeroize();
+        self.custom_data.zeroize();
+        for entry in &mut self.entries {
+            entry.zeroize();
+        }
+        self.entries.clear();
+        for group in &mut self.groups {
+            group.zeroize();
+        }
+        self.groups.clear();
+        for tag in &mut self.tags {
+            tag.zeroize();
+        }
+        self.tags.clear();
     }
 }
 
@@ -1130,6 +1396,36 @@ impl Entry {
     }
 }
 
+impl Zeroize for Entry {
+    fn zeroize(&mut self) {
+        self.id = KdbxUuid::ZERO;
+        self.title.zeroize();
+        self.username.zeroize();
+        self.password.zeroize();
+        self.url.zeroize();
+        self.override_url.zeroize();
+        self.notes.zeroize();
+        for tag in &mut self.tags {
+            tag.zeroize();
+        }
+        self.tags.clear();
+        for field in &mut self.fields {
+            field.zeroize();
+        }
+        self.fields.clear();
+        for attachment in &mut self.attachments {
+            attachment.zeroize();
+        }
+        self.attachments.clear();
+        self.auto_type.zeroize();
+        self.custom_data.zeroize();
+        for snapshot in &mut self.history {
+            snapshot.zeroize();
+        }
+        self.history.clear();
+    }
+}
+
 impl Drop for Entry {
     fn drop(&mut self) {
         self.title.zeroize();
@@ -1214,6 +1510,36 @@ pub struct KeePassMeta {
     pub custom_icons: Vec<CustomIcon>,
 }
 
+impl Zeroize for KeePassMeta {
+    fn zeroize(&mut self) {
+        self.generator.zeroize();
+        self.name.zeroize();
+        self.description.zeroize();
+        self.default_username.zeroize();
+        self.custom_data.zeroize();
+        for binary in &mut self.legacy_binaries {
+            binary.zeroize();
+        }
+        self.legacy_binaries.clear();
+        for icon in &mut self.custom_icons {
+            icon.zeroize();
+        }
+        self.custom_icons.clear();
+    }
+}
+
+impl Drop for KeePassMeta {
+    fn drop(&mut self) {
+        self.generator.zeroize();
+        self.name.zeroize();
+        self.description.zeroize();
+        self.default_username.zeroize();
+        for binary in &mut self.legacy_binaries {
+            binary.zeroize();
+        }
+    }
+}
+
 /// Checks the KeePass metadata history-limit ranges.
 pub fn history_limits_valid(meta: &KeePassMeta) -> bool {
     meta.history_max_items
@@ -1232,6 +1558,24 @@ pub struct CustomIcon {
     pub name: Option<String>,
     /// Optional modification time.
     pub last_modification: Option<KdbxTimestamp>,
+}
+
+impl Zeroize for CustomIcon {
+    fn zeroize(&mut self) {
+        self.uuid = KdbxUuid::ZERO;
+        self.data.zeroize();
+        if let Some(name) = &mut self.name {
+            name.zeroize();
+        }
+        self.name = None;
+        self.last_modification = None;
+    }
+}
+
+impl Drop for CustomIcon {
+    fn drop(&mut self) {
+        self.zeroize();
+    }
 }
 
 /// A deleted object record.
@@ -1299,6 +1643,19 @@ impl Default for KeePassDatabase {
             can_save_losslessly: true,
             write_options: None,
         }
+    }
+}
+
+impl Zeroize for KeePassDatabase {
+    fn zeroize(&mut self) {
+        self.meta.zeroize();
+        self.root.zeroize();
+        self.deleted_objects.clear();
+        self.binary_pool.zeroize();
+        self.public_custom_data.zeroize();
+        self.typed_public_custom_data.zeroize();
+        self.can_save_losslessly = false;
+        self.write_options = None;
     }
 }
 
@@ -1582,28 +1939,66 @@ mod debug_surface {
 
     #[test]
     fn secret_string_and_bytes_support_mutable_access_and_zeroize() {
-        use super::{ProtectedValue, SecretBytes, SecretString};
+        use super::{Entry, KdbxUuid, KeePassDatabase, ProtectedValue, SecretBytes, SecretString};
+        use crate::{OtpAlgorithm, OtpDigits, Totp, TotpParameters};
         use zeroize::Zeroize;
 
-        let mut text = SecretString::from_string(String::from("mutable-secret"));
-        assert_eq!(text.as_str(), "mutable-secret");
+        let mut text = SecretString::new();
+        text.push_str("mutable");
+        text.push('-');
+        text.push_str("secret");
+        assert_eq!(&*text, "mutable-secret");
+        assert_eq!(
+            text,
+            SecretString::from_bytes(b"mutable-secret".to_vec()).unwrap()
+        );
+        assert!(SecretString::from_bytes(vec![0xff]).is_err());
         text.as_mut_str().make_ascii_uppercase();
         assert_eq!(text.as_str(), "MUTABLE-SECRET");
-        text.zeroize();
+        text.clear();
         assert!(text.is_empty());
 
         let mut bytes = SecretBytes::from_vec(b"secret-bytes".to_vec());
         bytes.as_mut_slice()[0] = b'S';
         assert_eq!(bytes.as_slice(), b"Secret-bytes");
-        bytes.zeroize();
+        bytes.clear();
         assert!(bytes.is_empty());
 
-        let protected = ProtectedValue::from_text_protected("mem-protected-pw").unwrap();
+        let protected = ProtectedValue::from_secret_string_protected(SecretString::from_string(
+            String::from("mem-protected-pw"),
+        ))
+        .unwrap();
         assert!(protected.is_memory_protected());
         assert_eq!(
             protected.reveal_text().unwrap().as_str(),
             "mem-protected-pw"
         );
+
+        let mut db = KeePassDatabase::default();
+        db.meta.name = String::from("vault-name");
+        db.meta.default_username = String::from("admin");
+        let mut entry = Entry::new("Account");
+        entry.username = String::from("alice");
+        entry.notes = String::from("private note");
+        entry.password =
+            ProtectedValue::from_secret_string(SecretString::from_string(String::from("pw")));
+        entry.id = KdbxUuid::from_bytes([1; 16]);
+        db.root.add_entry(entry);
+        db.zeroize();
+        assert!(db.meta.name.is_empty());
+        assert!(db.meta.default_username.is_empty());
+        assert!(db.root.entries.is_empty());
+
+        let otp = Totp::generate_secret(
+            &TotpParameters {
+                secret: b"12345678901234567890",
+                algorithm: OtpAlgorithm::Sha1,
+                digits: OtpDigits::Six,
+                period: 30,
+            },
+            59,
+        );
+        assert_eq!(&*otp, "287082");
     }
 
     /// `zeroize`'s `Debug` for `Zeroizing` must not print the wrapped value.

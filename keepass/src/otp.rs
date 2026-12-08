@@ -92,9 +92,15 @@ impl OtpSecret {
         &self.0
     }
 }
+impl Zeroize for OtpSecret {
+    fn zeroize(&mut self) {
+        self.0.zeroize();
+    }
+}
+
 impl Drop for OtpSecret {
     fn drop(&mut self) {
-        self.0.zeroize();
+        self.zeroize();
     }
 }
 
@@ -159,20 +165,22 @@ impl Hotp {
             parameters.digits,
         )
     }
+    /// Generates one code wrapped in a zeroizing [`crate::SecretString`].
+    #[must_use]
+    pub fn generate_secret(parameters: &HotpParameters<'_>) -> crate::SecretString {
+        crate::SecretString::from_string(Self::generate(parameters))
+    }
     /// Verifies a code within an optional forward window.
     #[must_use]
     pub fn verify(code: &str, parameters: &HotpParameters<'_>, lookahead: u64) -> bool {
         (0..=lookahead).any(|offset| {
-            constant_time_eq(
-                code.as_bytes(),
-                generate(
-                    parameters.secret,
-                    parameters.counter.saturating_add(offset),
-                    parameters.algorithm,
-                    parameters.digits,
-                )
-                .as_bytes(),
-            )
+            let candidate = Zeroizing::new(generate(
+                parameters.secret,
+                parameters.counter.saturating_add(offset),
+                parameters.algorithm,
+                parameters.digits,
+            ));
+            constant_time_eq(code.as_bytes(), candidate.as_bytes())
         })
     }
 }
@@ -191,6 +199,11 @@ impl Totp {
             parameters.algorithm,
             parameters.digits,
         )
+    }
+    /// Generates a code wrapped in a zeroizing [`crate::SecretString`].
+    #[must_use]
+    pub fn generate_secret(parameters: &TotpParameters<'_>, timestamp: u64) -> crate::SecretString {
+        crate::SecretString::from_string(Self::generate(parameters, timestamp))
     }
     /// Generates a Steam Guard 5-character TOTP code for a Unix timestamp.
     #[must_use]
@@ -217,16 +230,13 @@ impl Totp {
         };
         let counter = timestamp / period;
         (counter.saturating_sub(window)..=counter.saturating_add(window)).any(|value| {
-            constant_time_eq(
-                code.as_bytes(),
-                generate(
-                    parameters.secret,
-                    value,
-                    parameters.algorithm,
-                    parameters.digits,
-                )
-                .as_bytes(),
-            )
+            let candidate = Zeroizing::new(generate(
+                parameters.secret,
+                value,
+                parameters.algorithm,
+                parameters.digits,
+            ));
+            constant_time_eq(code.as_bytes(), candidate.as_bytes())
         })
     }
 }
@@ -244,11 +254,11 @@ fn generate_with_encoder(
 ) -> String {
     const STEAM_ALPHABET: &[u8; 26] = b"23456789BCDFGHJKMNPQRTVWXY";
     let message = counter.to_be_bytes();
-    let digest = match algorithm {
+    let digest = Zeroizing::new(match algorithm {
         OtpAlgorithm::Sha1 => hmac_sha1(secret, &message),
         OtpAlgorithm::Sha256 => hmac_sha256(secret, &message),
         OtpAlgorithm::Sha512 => hmac_sha512(secret, &message),
-    };
+    });
     let offset = usize::from(digest[digest.len() - 1] & 0x0f);
     let value = (u32::from(digest[offset]) & 0x7f) << 24
         | u32::from(digest[offset + 1]) << 16

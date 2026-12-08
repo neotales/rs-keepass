@@ -18,7 +18,7 @@ mod memory_pin;
 mod windows_dpapi;
 
 #[cfg(feature = "memory-pin")]
-pub use memory_pin::{MAX_PINNED_BYTES, PinnedBytes};
+pub use memory_pin::{MAX_PINNED_BYTES, PinnedBytes, PinnedString};
 #[cfg(feature = "windows-dpapi")]
 pub use windows_dpapi::{DpapiScope, WindowsDpapiProvider};
 

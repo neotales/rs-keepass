@@ -133,6 +133,16 @@ impl PinnedBytes {
         }
     }
 
+    /// Returns the plaintext mutably for in-place edits and scrubbing.
+    #[must_use]
+    pub fn as_mut_slice(&mut self) -> &mut [u8] {
+        match &mut self.storage {
+            Storage::Heap(bytes) => bytes.as_mut_slice(),
+            #[cfg(unix)]
+            Storage::Mapped(mapped) => mapped.as_mut_slice(),
+        }
+    }
+
     /// Returns the plaintext length.
     #[must_use]
     pub fn len(&self) -> usize {
@@ -285,6 +295,11 @@ impl MappedSecret {
     fn as_slice(&self) -> &[u8] {
         self.map.as_ref().map_or(&[], |map| &map[..self.len])
     }
+
+    fn as_mut_slice(&mut self) -> &mut [u8] {
+        let len = self.len;
+        self.map.as_mut().map_or(&mut [], |map| &mut map[..len])
+    }
 }
 
 #[cfg(unix)]
@@ -301,9 +316,102 @@ impl Drop for MappedSecret {
     }
 }
 
+/// A mutable, zeroized UTF-8 secret string backed by [`PinnedBytes`].
+///
+/// The backing allocation is wiped before release and optionally locked into RAM
+/// on Unix via [`MemoryPinningPolicy`].
+pub struct PinnedString(PinnedBytes);
+
+impl PinnedString {
+    /// Copies `plaintext` into a pinned UTF-8 buffer and applies `policy`.
+    ///
+    /// The owned input string is zeroized on both success and failure.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same pinning errors as [`PinnedBytes::from_bytes`].
+    pub fn from_string(
+        policy: MemoryPinningPolicy,
+        plaintext: impl Into<String>,
+    ) -> Result<Self, MemoryProtectionError> {
+        let mut owned = Zeroizing::new(plaintext.into());
+        let bytes = std::mem::take(&mut *owned).into_bytes();
+        Ok(Self(PinnedBytes::from_bytes(policy, bytes)?))
+    }
+
+    /// Runs `operation` while any acquired platform lock is still held.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same pinning errors as [`Self::from_string`].
+    pub fn with_str<T>(
+        policy: MemoryPinningPolicy,
+        plaintext: impl Into<String>,
+        operation: impl FnOnce(&str) -> T,
+    ) -> Result<T, MemoryProtectionError> {
+        let pinned = Self::from_string(policy, plaintext)?;
+        Ok(operation(pinned.as_str()))
+    }
+
+    /// Returns the policy used to create this buffer.
+    #[must_use]
+    pub const fn policy(&self) -> MemoryPinningPolicy {
+        self.0.policy()
+    }
+
+    /// Returns the pinning status for this buffer.
+    #[must_use]
+    pub const fn status(&self) -> MemoryPinningStatus {
+        self.0.status()
+    }
+
+    /// Returns the plaintext string slice.
+    #[allow(
+        clippy::missing_panics_doc,
+        reason = "PinnedString only constructs from validated UTF-8 and preserves valid UTF-8"
+    )]
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        std::str::from_utf8(self.0.as_slice()).expect("PinnedString invariant: valid UTF-8")
+    }
+
+    /// Returns the plaintext string slice mutably for in-place edits and scrubbing.
+    #[allow(
+        clippy::missing_panics_doc,
+        reason = "PinnedString only constructs from validated UTF-8 and &mut str preserves UTF-8"
+    )]
+    #[must_use]
+    pub fn as_mut_str(&mut self) -> &mut str {
+        std::str::from_utf8_mut(self.0.as_mut_slice()).expect("PinnedString invariant: valid UTF-8")
+    }
+
+    /// Returns the plaintext byte length.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    /// Returns whether the plaintext string is empty.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
+impl fmt::Debug for PinnedString {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("PinnedString")
+            .field("policy", &self.policy())
+            .field("status", &self.status())
+            .field("len", &self.len())
+            .finish_non_exhaustive()
+    }
+}
+
 #[cfg(all(test, unix))]
 mod tests {
-    use super::page_rounded;
+    use super::{MemoryPinningPolicy, PinnedString, page_rounded};
 
     #[test]
     fn rounds_partial_lengths_up_to_one_page() {
@@ -312,5 +420,22 @@ mod tests {
         assert_eq!(page_rounded(1), Some(page));
         assert_eq!(page_rounded(page), Some(page));
         assert_eq!(page_rounded(page + 1), page.checked_mul(2));
+    }
+
+    #[test]
+    fn pinned_string_allows_in_place_mutation_and_redacts_debug() {
+        let mut pinned = PinnedString::from_string(MemoryPinningPolicy::Disabled, "secret-pw")
+            .expect("disabled pin");
+        assert_eq!(pinned.as_str(), "secret-pw");
+        pinned.as_mut_str().make_ascii_uppercase();
+        assert_eq!(pinned.as_str(), "SECRET-PW");
+        let rendered = format!("{pinned:?}");
+        assert!(!rendered.contains("SECRET-PW"));
+        assert!(!rendered.contains("secret-pw"));
+
+        let best_effort =
+            PinnedString::with_str(MemoryPinningPolicy::BestEffort, "pinned-pw", str::len)
+                .expect("best-effort pin");
+        assert_eq!(best_effort, 9);
     }
 }

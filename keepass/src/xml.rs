@@ -1679,19 +1679,19 @@ fn write_legacy_binaries(
     }
     xml.push_str("<Binaries>");
     for (id, (data, protected)) in binaries.into_iter().enumerate() {
-        let mut data = data;
+        let mut data = Zeroizing::new(data);
         if protected {
             stream.transform(&mut data);
         }
+        let encoded = Zeroizing::new(STANDARD.encode(&*data));
         write!(
             xml,
             "<Binary ID=\"{}\" Compressed=\"False\"{}>{}</Binary>",
             id,
             if protected { " Protected=\"True\"" } else { "" },
-            STANDARD.encode(&data)
+            &*encoded
         )
         .expect("writing to String cannot fail");
-        data.zeroize();
     }
     xml.push_str("</Binaries>");
     Ok(())
@@ -1739,7 +1739,8 @@ fn write_group(
     );
     write_times(xml, &group.times);
     if !group.tags.is_empty() {
-        write_text(xml, "Tags", &group.tags.join(";"));
+        let joined = Zeroizing::new(group.tags.join(";"));
+        write_text(xml, "Tags", &joined);
     }
     write_custom_data(xml, &group.custom_data, false);
     for entry in &group.entries {
@@ -1776,7 +1777,8 @@ fn write_entry(
     );
     write_times(xml, &entry.times);
     if !entry.tags.is_empty() {
-        write_text(xml, "Tags", &entry.tags.join(";"));
+        let joined = Zeroizing::new(entry.tags.join(";"));
+        write_text(xml, "Tags", &joined);
     }
     write_standard_field(
         xml,

@@ -142,11 +142,19 @@ impl KdbxCredentials {
     }
 }
 
-impl Drop for KdbxCredentials {
-    fn drop(&mut self) {
+impl Zeroize for KdbxCredentials {
+    fn zeroize(&mut self) {
         if let Some(password) = &mut self.password {
             password.zeroize();
         }
+        self.password = None;
+        self.providers.clear();
+    }
+}
+
+impl Drop for KdbxCredentials {
+    fn drop(&mut self) {
+        self.zeroize();
     }
 }
 
@@ -361,9 +369,15 @@ impl fmt::Debug for KdbxKeyFile {
     }
 }
 
+impl Zeroize for KdbxKeyFile {
+    fn zeroize(&mut self) {
+        self.key.zeroize();
+    }
+}
+
 impl Drop for KdbxKeyFile {
     fn drop(&mut self) {
-        self.key.zeroize();
+        self.zeroize();
     }
 }
 
