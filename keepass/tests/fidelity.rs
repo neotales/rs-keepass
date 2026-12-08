@@ -6,12 +6,61 @@
 #![allow(missing_docs)]
 
 use neotales_keepass::{
-    Attachment, CustomIcon, Entry, Field, KdbxFile, KdbxReadLimits, KdbxTimestamp, KdbxUuid,
-    KdbxWriteOptions, KdbxXml, KeePassDatabase, ProtectedValue, VariantValue,
+    Attachment, CustomIcon, Entry, Field, KdbxCredentials, KdbxFailureKind, KdbxFile,
+    KdbxReadLimits, KdbxTimestamp, KdbxUuid, KdbxWriteOptions, KdbxXml, KeePassDatabase,
+    ProtectedValue, VariantValue,
 };
 
 fn timestamp(seconds: i64) -> KdbxTimestamp {
     KdbxTimestamp::from_unix_seconds(seconds)
+}
+
+fn assert_xml_refuses_lossy_save(xml: &str, expected_title: &str) {
+    let limits = KdbxReadLimits::default();
+    let database = KdbxXml::import(xml.as_bytes(), &limits).unwrap();
+    assert_eq!(database.root.entries[0].title, expected_title);
+    assert!(!database.can_save_losslessly);
+
+    let mut output = Vec::new();
+    let mut credentials = KdbxCredentials::password("SYNTHETIC fixture passphrase").unwrap();
+    let error = KdbxFile::save(
+        &database,
+        &mut output,
+        &mut credentials,
+        KdbxWriteOptions::recommended(),
+        &limits,
+    )
+    .unwrap_err();
+    assert_eq!(error.kind, KdbxFailureKind::Unsupported);
+    assert_eq!(output, [] as [u8; 0]);
+}
+
+#[test]
+fn legacy_entry_name_without_title_remains_readable_and_refuses_save() {
+    assert_xml_refuses_lossy_save(
+        "<KeePassFile><Root><Group><Entry><Name>Synthetic legacy name</Name></Entry></Group></Root></KeePassFile>",
+        "Synthetic legacy name",
+    );
+}
+
+#[test]
+fn legacy_entry_name_with_title_remains_readable_and_refuses_save() {
+    assert_xml_refuses_lossy_save(
+        "<KeePassFile><Root><Group><Entry><Name>Synthetic legacy name</Name><String><Key>Title</Key><Value>Synthetic standard title</Value></String></Entry></Group></Root></KeePassFile>",
+        "Synthetic standard title",
+    );
+}
+
+#[test]
+fn legacy_history_entry_name_and_conflicting_autotype_aliases_refuse_save() {
+    assert_xml_refuses_lossy_save(
+        "<KeePassFile><Root><Group><Entry><String><Key>Title</Key><Value>Current</Value></String><History><Entry><Name>Historical name</Name></Entry></History></Entry></Group></Root></KeePassFile>",
+        "Current",
+    );
+    assert_xml_refuses_lossy_save(
+        "<KeePassFile><Root><Group><Entry><String><Key>Title</Key><Value>Alias test</Value></String><AutoType><Obfuscated>True</Obfuscated><DataTransferObfuscation>0</DataTransferObfuscation><Association><Window>Term</Window><Keystrokes>a</Keystrokes><KeystrokeSequence>b</KeystrokeSequence></Association></AutoType></Entry></Group></Root></KeePassFile>",
+        "Alias test",
+    );
 }
 
 #[test]

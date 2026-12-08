@@ -303,7 +303,6 @@ fn analyze_losslessness(root: &XmlNode) -> Result<bool, KdbxError> {
             ],
             "Entry" => &[
                 "UUID",
-                "Name",
                 "OverrideURL",
                 "IconID",
                 "CustomIconUUID",
@@ -387,6 +386,15 @@ fn analyze_losslessness(root: &XmlNode) -> Result<bool, KdbxError> {
                 *lossless = false;
             }
             visit(child_node, Some(&node.name), lossless)?;
+        }
+        if (node.name == "AutoType"
+            && seen.contains_key("Obfuscated")
+            && seen.contains_key("DataTransferObfuscation"))
+            || (node.name == "Association"
+                && seen.contains_key("Keystrokes")
+                && seen.contains_key("KeystrokeSequence"))
+        {
+            *lossless = false;
         }
         let attributes = allowed_attributes(node, parent);
         if node
